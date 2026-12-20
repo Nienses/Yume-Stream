@@ -8,7 +8,10 @@
  */
 
 const START_LEAD_S = 0.06;
-const AUDIO_LOOKAHEAD_US = 250_000;
+/** Lead added when the playback rate changes while playing. */
+const RESTART_LEAD_S = 0.02;
+/** How far ahead of the clock decoded chunks are scheduled, in AudioContext seconds. */
+const AUDIO_LOOKAHEAD_S = 0.25;
 const DROP_MARGIN_US = 10_000;
 
 interface AudioChunk {
@@ -25,6 +28,8 @@ interface AudioChunk {
 export interface ClockAnchor {
   mediaUs: number;
   ctxTime: number;
+  /** Media seconds per AudioContext second (playback rate). */
+  rate: number;
 }
 
 export class AudioOutput {
@@ -33,18 +38,42 @@ export class AudioOutput {
   private chunks: AudioChunk[] = [];
   private anchor: ClockAnchor | null = null;
   private volume = 1;
+  private rate = 1;
 
   /** Prepare the audio context. Must be called from a user gesture (play button). */
   async start(mediaUs: number): Promise<void> {
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') await ctx.resume();
-    this.anchor = { mediaUs, ctxTime: ctx.currentTime + START_LEAD_S };
+    this.anchor = { mediaUs, ctxTime: ctx.currentTime + START_LEAD_S, rate: this.rate };
   }
 
   /** Stop scheduled sources but keep the chunk queue for the next start(). */
   pause(): void {
     this.stopSources();
     this.anchor = null;
+  }
+
+  /**
+   * Change the playback rate. While playing, the clock is re-anchored at the
+   * current media time and scheduled chunks are scheduled again at the new
+   * rate. Note: like tape speed, the pitch follows the rate in this version.
+   */
+  setRate(rate: number): void {
+    const clamped = Math.min(4, Math.max(0.25, rate));
+    if (clamped === this.rate) return;
+    const ctx = this.ctx;
+    const anchor = this.anchor;
+    if (ctx && anchor) {
+      const mediaUs = this.clockUs() ?? anchor.mediaUs;
+      this.stopSources();
+      this.anchor = { mediaUs, ctxTime: ctx.currentTime + RESTART_LEAD_S, rate: clamped };
+    }
+    this.rate = clamped;
+  }
+
+  /** Current playback rate. */
+  get playbackRate(): number {
+    return this.rate;
   }
 
   /** Stop everything and drop queued audio (seek / epoch change). */
@@ -74,7 +103,7 @@ export class AudioOutput {
   clockUs(): number | null {
     if (!this.ctx || !this.anchor) return null;
     const elapsed = Math.max(0, this.ctx.currentTime - this.anchor.ctxTime);
-    return this.anchor.mediaUs + elapsed * 1_000_000;
+    return this.anchor.mediaUs + elapsed * this.anchor.rate * 1_000_000;
   }
 
   /** Anchor media time at the AudioContext clock. */
@@ -107,7 +136,8 @@ export class AudioOutput {
     if (!ctx || !anchor || !gain) return;
 
     const nowS = ctx.currentTime;
-    const posUs = anchor.mediaUs + Math.max(0, nowS - anchor.ctxTime) * 1_000_000;
+    const rate = anchor.rate;
+    const posUs = anchor.mediaUs + Math.max(0, nowS - anchor.ctxTime) * rate * 1_000_000;
     const dropBeforeUs = Math.max(posUs, anchor.mediaUs) - DROP_MARGIN_US;
 
     // Drop chunks that are fully in the past.
@@ -130,10 +160,12 @@ export class AudioOutput {
     const earliestS = Math.max(nowS, anchor.ctxTime);
     for (const chunk of this.chunks) {
       if (chunk.scheduled) continue;
-      const startCtx = anchor.ctxTime + (chunk.tsUs - anchor.mediaUs) / 1_000_000;
-      if (startCtx > nowS + AUDIO_LOOKAHEAD_US / 1_000_000) break; // queue is in time order
+      // When the chunk starts on the AudioContext clock at the current rate.
+      const startCtx = anchor.ctxTime + (chunk.tsUs - anchor.mediaUs) / 1_000_000 / rate;
+      if (startCtx > nowS + AUDIO_LOOKAHEAD_S) break; // queue is in time order
       const when = Math.max(startCtx, earliestS);
-      const offset = when - startCtx;
+      // Media seconds skipped when the start is late (rate converts ctx time to media time).
+      const offset = (when - startCtx) * rate;
       if (offset >= chunk.durUs / 1_000_000) continue; // fully late; will be dropped
 
       if (!chunk.buffer) {
@@ -146,6 +178,7 @@ export class AudioOutput {
 
       const source = ctx.createBufferSource();
       source.buffer = chunk.buffer;
+      source.playbackRate.value = rate;
       source.connect(gain);
       chunk.source = source;
       chunk.scheduled = true;

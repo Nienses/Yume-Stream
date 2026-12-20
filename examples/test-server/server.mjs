@@ -55,8 +55,25 @@ if (!existsSync(mediaPath)) {
 // ---- Yume-Stream media server ----
 const yume = await createYumeServer({ port, host: '127.0.0.1' });
 const source = await yume.addSource('main', mediaPath, { label: 'Test video' });
-await yume.createStream({ id: 'demo', sourceId: 'main', title: 'Yume-Stream demo' });
+await yume.createStream({
+  id: 'demo',
+  sourceId: 'main',
+  title: 'Yume-Stream demo',
+  // Small quality ladder so quality switching and ABR can be tried with the test video.
+  renditions: [
+    { height: 360, videoBitrate: '900k' },
+    { height: 240, videoBitrate: '450k' },
+    { height: 180, videoBitrate: '250k' },
+  ],
+});
 console.log(`Source "main": ${source.duration.toFixed(1)}s, ${source.video.width}x${source.video.height} @ ${source.video.frameRate}fps`);
+const demo = yume.getStreams().find((s) => s.attributes.streamId === 'demo');
+if (demo) {
+  const ladder = demo.attributes.renditions
+    .map((r) => `${r.index}: ${r.width}x${r.height} @ ${Math.round(r.bitrate / 1000)} kbps (${r.codec})`)
+    .join(', ');
+  console.log(`Renditions:         ${ladder}`);
+}
 console.log(`Yume-Stream server: ws://127.0.0.1:${yume.port}/ws  (stream id: "demo")`);
 console.log(`Stream list:        http://127.0.0.1:${yume.port}/streams`);
 

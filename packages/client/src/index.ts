@@ -16,6 +16,7 @@ import {
   type StreamId,
   type StreamInfo,
 } from '@yume-stream/protocol';
+import { AbrController } from './abr.js';
 import { AudioOutput } from './audio.js';
 import { createRenderer, type FrameRenderer, type RenderBackend } from './renderer.js';
 import { StreamTransport } from './transport.js';
@@ -23,6 +24,24 @@ import { StreamTransport } from './transport.js';
 export type { RenderBackend } from './renderer.js';
 
 export type PlaybackState = 'idle' | 'playing' | 'paused' | 'ended';
+
+/** Quality selection: a rendition index, or 'auto' for bandwidth-based ABR. */
+export type QualityChoice = number | 'auto';
+
+/** Payload of the `quality` event: the rendition that is now in use. */
+export interface QualityEvent {
+  rendition: number;
+  /** Total target bitrate of the rendition, in bits per second. */
+  bitrate: number;
+  /** True when the rendition was chosen by ABR, false for a manual choice. */
+  auto: boolean;
+}
+
+/** How often ABR checks the media lead, in milliseconds. */
+const ABR_CHECK_INTERVAL_MS = 500;
+/** Playback rate limits. */
+const MIN_RATE = 0.25;
+const MAX_RATE = 4;
 
 export interface YumeStreamOptions {
   /** WebSocket URL of the server, e.g. "ws://localhost:8080/ws". */
@@ -41,6 +60,8 @@ export interface YumeEventMap {
   /** Full stream state: sent on connect and after every plan change (new epoch). */
   info: StreamInfo;
   state: PlaybackState;
+  /** The rendition in use changed (manual choice, ABR or server default). */
+  quality: QualityEvent;
   ended: undefined;
   error: Error;
 }
@@ -77,6 +98,21 @@ export class YumeStream {
   private destroyed = false;
   private connectResolve: (() => void) | null = null;
   private connectReject: ((err: Error) => void) | null = null;
+
+  // Quality / ABR
+  private qualityMode: 'auto' | 'manual' = 'auto';
+  private manualQuality: number | null = null;
+  /** Rendition requested from the server; becomes `videoRendition` when its config arrives. */
+  private targetRendition: number | null = null;
+  /** Rendition of the last video config packet (the rendition being decoded). */
+  private videoRendition: number | null = null;
+  private readonly abr = new AbrController();
+  private lastAbrCheckMs = 0;
+
+  // Playback controls
+  private videoOn = true;
+  private playbackRateValue = 1;
+  private lastProgressSentMs = 0;
 
   private readonly listeners = new Map<keyof YumeEventMap, Set<(payload: unknown) => void>>();
 
@@ -140,6 +176,7 @@ export class YumeStream {
     this.pausedPositionUs = this.positionUs;
     this.output.pause();
     this.setState('paused');
+    this.sendProgress();
   }
 
   /** Jump to a time in seconds on the effective timeline. */
@@ -150,6 +187,82 @@ export class YumeStream {
 
   setVolume(value: number): void {
     this.output.setVolume(value);
+  }
+
+  /**
+   * Change the playback speed (0.25 to 4). Video and audio follow the new
+   * rate; the pitch of the audio follows the rate too in this version.
+   */
+  setPlaybackRate(rate: number): void {
+    if (!Number.isFinite(rate)) return;
+    const clamped = Math.min(MAX_RATE, Math.max(MIN_RATE, rate));
+    if (clamped === this.playbackRateValue) return;
+    this.playbackRateValue = clamped;
+    this.output.setRate(clamped);
+    this.sendProgress();
+  }
+
+  get playbackRate(): number {
+    return this.playbackRateValue;
+  }
+
+  /**
+   * Pick a rendition, or 'auto' to let ABR choose from the measured bandwidth.
+   * The switch starts at the current playback position and does not stop
+   * audio or bump the epoch. Throws when the rendition does not exist.
+   */
+  setQuality(quality: QualityChoice): void {
+    if (!this.info || this.destroyed) return;
+    if (quality === 'auto') {
+      this.qualityMode = 'auto';
+      this.manualQuality = null;
+      this.abr.resetAll();
+      return;
+    }
+    const rendition = this.info.attributes.renditions.find((r) => r.index === quality);
+    if (!rendition) throw new Error(`No rendition ${String(quality)} in this stream`);
+    this.qualityMode = 'manual';
+    this.manualQuality = quality;
+    this.sendRendition(quality);
+  }
+
+  /** Current quality choice: 'auto' for ABR, or the manual rendition index. */
+  get quality(): QualityChoice {
+    return this.qualityMode === 'auto' ? 'auto' : (this.manualQuality ?? 'auto');
+  }
+
+  /** Rendition of the video frames that are being decoded, or null before the first config. */
+  get activeRendition(): number | null {
+    return this.videoRendition;
+  }
+
+  /**
+   * Turn the video image on or off. When off, video packets are ignored and
+   * decoded frames are freed (the canvas holds the last image); audio keeps
+   * playing. Turning it on again asks the server to restart video from the
+   * current position, so decoding starts from a keyframe at once.
+   */
+  setVideoEnabled(enabled: boolean): void {
+    if (this.videoOn === enabled) return;
+    this.videoOn = enabled;
+    if (!enabled) {
+      for (const buffered of this.frames) buffered.frame.close();
+      this.frames = [];
+      if (this.videoDecoder && this.videoDecoder.state === 'configured') this.videoDecoder.reset();
+      this.videoConfigured = false;
+      this.abr.resetAll();
+      return;
+    }
+    this.videoConfigured = false;
+    const renditions = this.info?.attributes.renditions ?? [];
+    if (renditions.length > 0) {
+      const index = this.targetRendition ?? this.videoRendition ?? renditions[renditions.length - 1]!.index;
+      this.sendRendition(index);
+    }
+  }
+
+  get videoEnabled(): boolean {
+    return this.videoOn;
   }
 
   on<E extends keyof YumeEventMap>(event: E, listener: (payload: YumeEventMap[E]) => void): () => void {
@@ -221,6 +334,7 @@ export class YumeStream {
     }
     if (this.destroyed) return;
     this.setState('playing');
+    this.sendProgress();
   }
 
   private seekInternal(time: number): void {
@@ -231,6 +345,15 @@ export class YumeStream {
     this.resetMedia();
     this.pausedPositionUs = clamped * 1_000_000;
     this.transport?.send({ type: 'seek', time: clamped });
+    this.sendProgress();
+  }
+
+  /** Tell the server where playback is, so it sends only a small lead ahead. */
+  private sendProgress(): void {
+    if (!this.info || this.destroyed) return;
+    this.lastProgressSentMs = performance.now();
+    const time = Math.min(Math.max(0, this.position), Math.max(0, this.duration - 0.05));
+    this.transport?.send({ type: 'progress', time, paused: this.playbackState !== 'playing' });
   }
 
   private setState(next: PlaybackState): void {
@@ -295,6 +418,9 @@ export class YumeStream {
 
     this.resetMedia();
     this.pausedPositionUs = Math.min(Math.max(0, startUs), this.durationUs);
+    // A new epoch restarts both decoders with fresh config packets.
+    this.videoConfigured = false;
+    this.audioConfigured = false;
 
     if (autoPlay) {
       void this.startPlayback(this.pausedPositionUs);
@@ -314,16 +440,26 @@ export class YumeStream {
     const isKeyframe = (header.flags & PacketFlags.Keyframe) !== 0;
 
     if (header.track === PacketTrack.Video) {
-      if (isConfig) this.configureVideo(payload);
+      if (!this.videoOn) return;
+      this.abr.noteMedia(header.timestampUs + header.durationUs);
+      if (isConfig) this.configureVideo(payload, header);
       else this.decodeVideo(payload, header, isKeyframe);
     } else if (header.track === PacketTrack.Audio) {
+      this.abr.noteMedia(header.timestampUs + header.durationUs);
       if (isConfig) this.configureAudio(payload);
       else this.decodeAudio(payload, header);
     }
   }
 
-  private configureVideo(avcC: Uint8Array): void {
-    if (!this.info) return;
+  private configureVideo(avcC: Uint8Array, header: PacketHeader): void {
+    const info = this.info;
+    if (!info) return;
+    const renditions = info.attributes.renditions;
+    const rendition =
+      renditions.find((r) => r.index === header.rendition) ?? renditions[renditions.length - 1] ?? null;
+    if (!rendition) return;
+    const switching = this.videoRendition !== null && this.videoRendition !== rendition.index;
+
     if (!this.videoDecoder) {
       this.videoDecoder = new VideoDecoder({
         output: (frame) => this.onVideoFrame(frame),
@@ -332,11 +468,10 @@ export class YumeStream {
     }
     try {
       if (this.videoDecoder.state === 'configured') this.videoDecoder.reset();
-      const video = this.info.attributes.video;
       this.videoDecoder.configure({
-        codec: video.codec,
-        codedWidth: video.width,
-        codedHeight: video.height,
+        codec: rendition.codec,
+        codedWidth: rendition.width,
+        codedHeight: rendition.height,
         optimizeForLatency: true,
         // AVC codec registration: packets are Annex B, so no avcC description is needed.
         avc: { format: 'annexb' },
@@ -346,6 +481,27 @@ export class YumeStream {
       this.emit('error', err instanceof Error ? err : new Error(String(err)));
     }
     void avcC;
+
+    if (switching) {
+      // Old-rendition frames at or after the switch point are replaced by the new rendition.
+      const remaining: BufferedFrame[] = [];
+      for (const buffered of this.frames) {
+        if (buffered.tsUs >= header.timestampUs) buffered.frame.close();
+        else remaining.push(buffered);
+      }
+      this.frames = remaining;
+    }
+    if (this.videoRendition !== rendition.index) {
+      this.videoRendition = rendition.index;
+      if (this.targetRendition === null || this.targetRendition === rendition.index) {
+        this.targetRendition = rendition.index;
+      }
+      this.emit('quality', {
+        rendition: rendition.index,
+        bitrate: rendition.bitrate,
+        auto: this.qualityMode === 'auto',
+      });
+    }
   }
 
   private configureAudio(opusHead: Uint8Array): void {
@@ -403,9 +559,37 @@ export class YumeStream {
   }
 
   private onVideoFrame(frame: VideoFrame): void {
+    if (!this.videoOn) {
+      frame.close();
+      return;
+    }
     const frameRate = this.info?.attributes.video.frameRate ?? 30;
     const durUs = frame.duration ?? Math.round(1_000_000 / frameRate);
     this.frames.push({ frame, tsUs: frame.timestamp, durUs });
+  }
+
+  /** Ask the server to use `index` from the current playback position on. */
+  private sendRendition(index: number): void {
+    this.targetRendition = index;
+    const time = Math.min(Math.max(0, this.position), Math.max(0, this.duration - 0.05));
+    this.transport?.send({ type: 'selectRendition', index, time });
+  }
+
+  /** ABR: check the media lead and step the rendition up or down when needed. */
+  private updateAbr(nowMs: number): void {
+    if (this.qualityMode !== 'auto' || !this.info || !this.videoOn) return;
+    if (this.playbackState !== 'playing') return;
+    // Near the end of the stream the lead is small because little media is left,
+    // not because the connection is slow.
+    if (this.endedReceived || this.durationUs - this.positionUs < 2_000_000) return;
+    if (nowMs - this.lastAbrCheckMs < ABR_CHECK_INTERVAL_MS) return;
+    this.lastAbrCheckMs = nowMs;
+    const renditions = this.info.attributes.renditions;
+    if (renditions.length < 2) return;
+    // Wait for a requested switch to arrive before deciding again.
+    if (this.videoRendition === null || this.targetRendition !== this.videoRendition) return;
+    const next = this.abr.decide(nowMs, this.positionUs, renditions, this.videoRendition);
+    if (next !== null) this.sendRendition(next);
   }
 
   private resetMedia(): void {
@@ -420,6 +604,7 @@ export class YumeStream {
       this.renderedFrame = null;
     }
     this.output.reset();
+    this.abr.resetMedia();
     this.endedReceived = false;
     this.endedEmitted = false;
   }
@@ -430,9 +615,14 @@ export class YumeStream {
     if (this.destroyed) return;
     this.rafId = requestAnimationFrame(this.tick);
 
+    const nowMs = performance.now();
     const posUs = this.positionUs;
     this.output.schedule();
     this.renderAt(posUs);
+    this.updateAbr(nowMs);
+    if (this.playbackState === 'playing' && nowMs - this.lastProgressSentMs >= 500) {
+      this.sendProgress();
+    }
 
     if (
       this.playbackState === 'playing' &&
@@ -444,6 +634,7 @@ export class YumeStream {
       this.pausedPositionUs = this.durationUs;
       this.output.pause();
       this.setState('ended');
+      this.sendProgress();
       this.emit('ended', undefined);
     }
   };

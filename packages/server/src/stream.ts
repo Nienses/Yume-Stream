@@ -11,6 +11,7 @@ import type {
   TimelinePiece,
   VideoTrackAttributes,
 } from '@yume-stream/protocol';
+import type { StreamMediaCache } from './cache.js';
 import type { ProbedSource } from './probe.js';
 
 export interface RegisteredSource {
@@ -21,18 +22,35 @@ export interface RegisteredSource {
   probe: ProbedSource;
 }
 
+/** One step of the stream's rendition ladder. */
+export interface RenditionSpec {
+  index: number;
+  width: number;
+  height: number;
+  /** ffmpeg bitrate text for the video encoder, e.g. "1500k". */
+  videoBitrate: string;
+  /** Total target bitrate in bits per second (video + audio). */
+  bitrate: number;
+  /** WebCodecs codec string of the H.264 output, e.g. "avc1.64001e". */
+  codec: string;
+}
+
 export interface StreamDefinition {
   id: string;
   mainSourceId: string;
   title?: string;
   /** Seconds between forced keyframes and known interrupt points. */
   gopSeconds: number;
-  /** Target video bitrate for the (single) rendition, e.g. "1500k". */
-  videoBitrate: string;
   /** Target audio bitrate, e.g. "128k". */
   audioBitrate: string;
-  /** WebCodecs codec string of the server's H.264 output, e.g. "avc1.64001e". */
-  videoCodec: string;
+  /** Quality ladder, lowest quality first. */
+  renditions: RenditionSpec[];
+}
+
+/** Everything a session needs: the stream definition and its shared media cache. */
+export interface StreamRuntime {
+  definition: StreamDefinition;
+  cache: StreamMediaCache;
 }
 
 /** Parse "1500k", "2M" or "1500000" into bits per second. */
@@ -60,7 +78,7 @@ export function sourceAttributes(source: RegisteredSource): SourceAttributes {
 
 /**
  * Build the stream description for one epoch at timeline position `startTime`.
- * The timeline holds one main piece in Step 1; interrupts add more pieces.
+ * The timeline holds one main piece in Step 3; interrupts add more pieces.
  */
 export function buildStreamInfo(
   stream: StreamDefinition,
@@ -69,21 +87,23 @@ export function buildStreamInfo(
   startTime: number,
 ): StreamInfo {
   const p = source.probe;
+  const top = stream.renditions[stream.renditions.length - 1]!;
   const video: VideoTrackAttributes = {
-    codec: stream.videoCodec,
-    width: p.video.width,
-    height: p.video.height,
+    codec: top.codec,
+    width: top.width,
+    height: top.height,
     frameRate: p.video.frameRate,
   };
   const audio: AudioTrackAttributes | null = p.audio
     ? { codec: 'opus', sampleRate: 48000, channels: 2 }
     : null;
-  const rendition: RenditionAttributes = {
-    index: 0,
-    width: p.video.width,
-    height: p.video.height,
-    bitrate: parseBitrate(stream.videoBitrate) + (p.audio ? parseBitrate(stream.audioBitrate) : 0),
-  };
+  const renditions: RenditionAttributes[] = stream.renditions.map((r) => ({
+    index: r.index,
+    width: r.width,
+    height: r.height,
+    bitrate: r.bitrate,
+    codec: r.codec,
+  }));
   const attributes: StreamAttributes = {
     streamId: stream.id,
     epoch,
@@ -92,7 +112,7 @@ export function buildStreamInfo(
     startTime,
     video,
     audio,
-    renditions: [rendition],
+    renditions,
     subtitles: [],
     sources: [sourceAttributes(source)],
   };

@@ -11,20 +11,22 @@ while playback continues. A viewer does not need a reload or a restart.
 
 ## Status
 
-**Steps 0-2 are done: a working vertical slice.**
+**Steps 0-3 are done: server pipeline, browser client, quality ladder and ABR.**
 
-- The server registers a video file as a source, creates a stream, opens a
-  WebSocket session and sends H.264 (libx264) and Opus (libopus) packets made
-  by ffmpeg. One rendition exists for now. A seek starts a new encoder at the
-  new position and raises the epoch.
+- The server registers a video file as a source and creates a stream with a
+  rendition ladder (built from the source height, or given as
+  `renditions`). Media is encoded by ffmpeg (H.264 libx264 + Opus libopus)
+  into independent segments and kept in a shared per-stream segment cache, so
+  two sessions of the same stream share one encode. A seek starts a new epoch
+  at the new position.
 - The browser client connects, decodes with WebCodecs and renders on the
   canvas with WebGPU when available (WebGL2 fallback). It supports play,
-  pause, seek, volume and restart after the end.
-- `examples/` holds a small test server and test page.
+  pause, seek, volume, playback rate, video on/off, manual quality selection
+  and ABR (automatic quality from the buffered media lead).
+- `examples/` holds a small test server (with a 3-step ladder) and test page.
 
-The other features (quality ladder, ABR, interrupts, subtitles,
-post-processing, screenshot) are built in the next steps listed under
-[Roadmap](#roadmap).
+The other features (interrupts, subtitles, post-processing, screenshot) are
+built in the next steps listed under [Roadmap](#roadmap).
 
 ## Principles
 
@@ -68,6 +70,17 @@ post-processing, screenshot) are built in the next steps listed under
   refer to sources by ID only and can not give file paths or URLs.
 - ffmpeg (system dependency, `libx264` + `libopus`) probes, encodes and
   produces H.264 access units and Opus packets. No MSE/fMP4 is used.
+- Media is encoded in independent segments: one GOP of video (always starting
+  with an IDR frame) and 20 ms Opus packets of audio, on a shared time grid.
+  Segments live in a per-stream cache (`cache.ts`), so sessions share them.
+  Every rendition uses the same frame grid.
+- A rendition switch does not bump the epoch and does not restart audio: the
+  server restarts only the video cursor at the client's position with the new
+  rendition and sends a fresh video config packet (avcC). The client switches
+  its video decoder at that packet.
+- Flow control: the client sends its playhead with `progress`. The server
+  sends media only 4 s ahead of the playhead while playing (1.5 s while
+  paused). Without `progress` messages the server sends without a lead limit.
 - A track (audio or video) can be **muted, replaced or extended** on a
   buffer (ring-buffer style) without stopping the stream or restarting it.
 - Stream attributes (duration, quality list, tracks, timeline pieces and
@@ -132,8 +145,18 @@ old epoch and continues with the new plan at once.
 - **Screenshot:** returns base64. Option `includeSubtitles` selects with or
   without subtitles. The image is taken from the virtual-canvas inputs,
   not from the physical canvas.
-- **Quality:** live bitrate/quality selection from measured bandwidth
-  (ABR), plus manual selection.
+- **Quality:** `setQuality(index)` picks a rendition, `setQuality('auto')`
+  turns on ABR. ABR watches the media lead (received media ahead of the
+  playhead): it steps down one rendition when the lead is under 1.2 s and
+  probes one step up after 6 s with a lead of 3 s or more. The probe hold
+  time doubles after each step down (up to 30 s).
+- **Playback rate:** `setPlaybackRate(0.25 .. 4)`. Video and audio follow the
+  rate; in this version the audio pitch follows the rate too (like tape
+  speed), pitch-preserving time stretch is not implemented.
+- **Video on/off:** `setVideoEnabled(false)` ignores video packets and frees
+  decoded frames; audio keeps playing. Turning video on again asks the server
+  to restart video from the current position, so decoding starts from a
+  keyframe at once.
 - **Stream info:** the server sends the stream info unchanged. The client
   shows past, active and planned interrupts only if the developer asks.
 - **Controls:** volume/mute, playback rate, pause/resume, seek, rendition
@@ -159,19 +182,21 @@ yume-stream/
 │   ├── server/                  @yume-stream/server
 │   │   └── src/
 │   │       ├── server.ts        YumeServer, createYumeServer, sources and streams
-│   │       ├── session.ts       one WebSocket session, info/welcome/seek flow
+│   │       ├── session.ts       one WebSocket session, pump, seek and quality switch
 │   │       ├── encoder.ts       ffmpeg pipeline (libx264 + libopus), packets
+│   │       ├── cache.ts         shared segment cache (video per rendition, audio once)
 │   │       ├── probe.ts         ffprobe metadata
 │   │       ├── avc.ts           Annex B splitter, SPS/PPS -> avcC, codec string
 │   │       ├── ogg.ts           Ogg Opus reader, OpusHead, packet durations
 │   │       ├── ws.ts            minimal WebSocket server connection (RFC 6455)
-│   │       ├── stream.ts        stream state, attributes builder
+│   │       ├── stream.ts        stream state, rendition ladder types, attributes builder
 │   │       └── index.ts
 │   └── client/                  @yume-stream/client
 │       └── src/
-│           ├── index.ts         YumeStream (connect, play, pause, seek, events)
+│           ├── index.ts         YumeStream (connect, play, pause, seek, quality, events)
+│           ├── abr.ts           ABR controller (media lead water marks)
 │           ├── transport.ts     WebSocket transport
-│           ├── audio.ts         audio output and playback clock
+│           ├── audio.ts         audio output, playback clock and rate
 │           └── renderer.ts      WebGPU renderer, WebGL2 fallback
 └── examples/
     ├── test-server/server.mjs   test media server + static page server
@@ -211,7 +236,7 @@ source file.
   ffmpeg pipeline (H.264 + Opus), packetization; small test server.
 - [x] **Step 2:** client core: WebSocket transport, WebCodecs decode,
   WebGPU render, WebGL2 fallback; small test page.
-- [ ] **Step 3:** playback controls, quality ladder and ABR.
+- [x] **Step 3:** playback controls (rate, video on/off), quality ladder, shared segment cache and ABR.
 - [ ] **Step 4:** interrupt engine: video-level rules and session schedules.
 - [ ] **Step 5:** subtitles: ASS (SubtitlesOctopus), SRT/VTT renderer, cue API.
 - [ ] **Step 6:** post-processing filters, screenshot, subtitles overlay composition.

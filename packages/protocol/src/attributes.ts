@@ -36,8 +36,10 @@ export interface RenditionAttributes {
   index: number;
   width: number;
   height: number;
-  /** Total target bitrate in bits per second. */
+  /** Total target bitrate in bits per second (video + audio). */
   bitrate: number;
+  /** WebCodecs codec string of this rendition's H.264 video, e.g. "avc1.64001e". */
+  codec: string;
 }
 
 /** What a registered source is, as reported to clients. */
@@ -61,6 +63,7 @@ export interface StreamAttributes {
   originalDuration: number;
   /** Main timeline position where the current epoch starts, in seconds. */
   startTime: number;
+  /** Video attributes of the highest rendition (frameRate is the same for all renditions). */
   video: VideoTrackAttributes;
   /** Null when the stream has no audio track. */
   audio: AudioTrackAttributes | null;

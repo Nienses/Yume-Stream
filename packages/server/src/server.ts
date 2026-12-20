@@ -6,14 +6,18 @@
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { StreamId, StreamInfo, SourceAttributes } from '@yume-stream/protocol';
+import { StreamMediaCache } from './cache.js';
 import { probeVideoCodec } from './encoder.js';
 import { probeFile } from './probe.js';
 import { StreamSession, type SessionHooks } from './session.js';
 import {
   buildStreamInfo,
+  parseBitrate,
   sourceAttributes,
   type RegisteredSource,
+  type RenditionSpec,
   type StreamDefinition,
+  type StreamRuntime,
 } from './stream.js';
 import { acceptWebSocket } from './ws.js';
 
@@ -29,6 +33,16 @@ export interface AddSourceOptions {
   label?: string;
 }
 
+/** One step of the quality ladder passed to createStream. */
+export interface RenditionOption {
+  /** Target height in pixels. Default: main source height. */
+  height?: number;
+  /** Target width in pixels. Default: keeps the source aspect ratio. */
+  width?: number;
+  /** Target video bitrate, e.g. "1500k". Default: chosen from the height. */
+  videoBitrate?: string;
+}
+
 export interface CreateStreamOptions {
   /** Stream ID clients use in `hello`. */
   id: StreamId;
@@ -37,10 +51,14 @@ export interface CreateStreamOptions {
   title?: string;
   /** Seconds between forced keyframes and known interrupt points. Default 2. */
   gopSeconds?: number;
-  /** Target video bitrate for rendition 0. Default "1500k". */
-  videoBitrate?: string;
   /** Target audio bitrate. Default "128k". */
   audioBitrate?: string;
+  /**
+   * Quality ladder. Renditions are sorted from lowest to highest bitrate and
+   * get indexes in that order. When omitted, a ladder is built from the
+   * source height (1080p / 720p / 480p / 360p steps that fit the source).
+   */
+  renditions?: RenditionOption[];
 }
 
 export interface StreamHandle {
@@ -53,7 +71,7 @@ export class YumeServer implements SessionHooks {
   private readonly options: Required<YumeServerOptions>;
   private readonly http: HttpServer;
   private readonly sources = new Map<string, RegisteredSource>();
-  private readonly streams = new Map<string, StreamDefinition>();
+  private readonly streams = new Map<string, StreamRuntime>();
   private readonly sessions = new Set<StreamSession>();
   private listening = false;
   private boundPort = 0;
@@ -118,34 +136,34 @@ export class YumeServer implements SessionHooks {
     return sourceAttributes(source);
   }
 
-  /** Create a stream on a registered source. Runs a tiny encode to learn the H.264 codec string. */
+  /** Create a stream on a registered source. Runs a tiny encode per rendition to learn its H.264 codec string. */
   async createStream(options: CreateStreamOptions): Promise<StreamHandle> {
     if (this.streams.has(options.id)) throw new Error(`Stream "${options.id}" already exists`);
     const source = this.sources.get(options.sourceId);
     if (!source) throw new Error(`Unknown source "${options.sourceId}"`);
 
     const gopSeconds = options.gopSeconds ?? 2;
-    const videoBitrate = options.videoBitrate ?? '1500k';
     const audioBitrate = options.audioBitrate ?? '128k';
-    const { codec } = await probeVideoCodec({
-      filePath: source.path,
-      startTime: 0,
-      fps: source.probe.video.frameRate,
-      gopSeconds,
-      videoBitrate,
-    });
+    const renditions = await buildRenditions(options, source, audioBitrate, gopSeconds);
 
-    const stream: StreamDefinition = {
+    const definition: StreamDefinition = {
       id: options.id,
       mainSourceId: options.sourceId,
       gopSeconds,
-      videoBitrate,
       audioBitrate,
-      videoCodec: codec,
+      renditions,
       ...(options.title !== undefined ? { title: options.title } : {}),
     };
-    this.streams.set(stream.id, stream);
-    return { id: stream.id, mainSourceId: stream.mainSourceId, ...(stream.title !== undefined ? { title: stream.title } : {}) };
+    const runtime: StreamRuntime = {
+      definition,
+      cache: new StreamMediaCache(definition, source.path, source.probe),
+    };
+    this.streams.set(definition.id, runtime);
+    return {
+      id: definition.id,
+      mainSourceId: definition.mainSourceId,
+      ...(definition.title !== undefined ? { title: definition.title } : {}),
+    };
   }
 
   /** Remove a stream. Open sessions of that stream are closed. */
@@ -160,7 +178,8 @@ export class YumeServer implements SessionHooks {
   /** List active streams with all attributes (for the server owner). */
   getStreams(): StreamInfo[] {
     const list: StreamInfo[] = [];
-    for (const stream of this.streams.values()) {
+    for (const runtime of this.streams.values()) {
+      const stream = runtime.definition;
       const source = this.sources.get(stream.mainSourceId);
       if (!source) continue;
       list.push(buildStreamInfo(stream, source, 0, 0));
@@ -170,7 +189,7 @@ export class YumeServer implements SessionHooks {
 
   // ---- SessionHooks ----
 
-  getStream(id: string): StreamDefinition | undefined {
+  getStream(id: string): StreamRuntime | undefined {
     return this.streams.get(id);
   }
 
@@ -214,6 +233,80 @@ export class YumeServer implements SessionHooks {
     session = new StreamSession(conn, this);
     this.sessions.add(session);
   }
+}
+
+const DEFAULT_HEIGHTS = [1080, 720, 480, 360];
+
+function defaultVideoBitrate(height: number): string {
+  if (height >= 1000) return '4000k';
+  if (height >= 700) return '2500k';
+  if (height >= 450) return '1200k';
+  if (height >= 330) return '700k';
+  return '400k';
+}
+
+function even(value: number): number {
+  return Math.max(2, Math.round(value / 2) * 2);
+}
+
+/** Resolve the stream's rendition ladder and probe each rendition's codec string. */
+async function buildRenditions(
+  options: CreateStreamOptions,
+  source: RegisteredSource,
+  audioBitrate: string,
+  gopSeconds: number,
+): Promise<RenditionSpec[]> {
+  const sourceWidth = source.probe.video.width;
+  const sourceHeight = source.probe.video.height;
+  let specs = options.renditions ?? [];
+  if (specs.length === 0) {
+    const heights = [...new Set([...DEFAULT_HEIGHTS.filter((h) => h <= sourceHeight), sourceHeight])].sort((a, b) => a - b);
+    specs = heights.map((height) => ({ height }));
+  }
+  const resolved = specs.map((spec) => {
+    const height = even(
+      spec.height ?? (spec.width !== undefined ? Math.round((sourceHeight * spec.width) / sourceWidth) : sourceHeight),
+    );
+    const width = even(spec.width ?? Math.round((sourceWidth * height) / sourceHeight));
+    return { width, height, videoBitrate: spec.videoBitrate ?? defaultVideoBitrate(height) };
+  });
+  // Lowest quality first. Index follows that order.
+  resolved.sort(
+    (a, b) =>
+      parseBitrate(a.videoBitrate) - parseBitrate(b.videoBitrate) ||
+      a.height - b.height ||
+      a.width - b.width,
+  );
+  const unique = resolved.filter(
+    (r, i) =>
+      i === 0 ||
+      r.width !== resolved[i - 1]!.width ||
+      r.height !== resolved[i - 1]!.height ||
+      r.videoBitrate !== resolved[i - 1]!.videoBitrate,
+  );
+  const audioBits = source.probe.audio ? parseBitrate(audioBitrate) : 0;
+  const ladder: RenditionSpec[] = [];
+  for (const r of unique) {
+    const { codec } = await probeVideoCodec({
+      filePath: source.path,
+      startTime: 0,
+      fps: source.probe.video.frameRate,
+      gopSeconds,
+      videoBitrate: r.videoBitrate,
+      width: r.width,
+      height: r.height,
+    });
+    ladder.push({
+      index: ladder.length,
+      width: r.width,
+      height: r.height,
+      videoBitrate: r.videoBitrate,
+      bitrate: parseBitrate(r.videoBitrate) + audioBits,
+      codec,
+    });
+  }
+  if (ladder.length === 0) throw new Error('A stream needs at least one rendition');
+  return ladder;
 }
 
 /** Create a server and start listening. */

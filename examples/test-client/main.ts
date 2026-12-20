@@ -11,6 +11,9 @@ const playButton = document.querySelector<HTMLButtonElement>('#play')!;
 const seekSlider = document.querySelector<HTMLInputElement>('#seek')!;
 const timeLabel = document.querySelector<HTMLSpanElement>('#time')!;
 const volumeSlider = document.querySelector<HTMLInputElement>('#volume')!;
+const qualitySelect = document.querySelector<HTMLSelectElement>('#quality')!;
+const rateSelect = document.querySelector<HTMLSelectElement>('#rate')!;
+const videoCheckbox = document.querySelector<HTMLInputElement>('#video-enabled')!;
 const statusLabel = document.querySelector<HTMLParagraphElement>('#status')!;
 const logBox = document.querySelector<HTMLPreElement>('#log')!;
 
@@ -25,8 +28,17 @@ function log(message: string): void {
 function updateStatus(): void {
   const state = player.state;
   const backend = player.backend ?? 'none';
-  statusLabel.textContent = `state: ${state} · renderer: ${backend} · stream: demo`;
+  const rendition = player.activeRendition ?? '-';
+  const quality = player.quality;
+  statusLabel.textContent =
+    `state: ${state} · renderer: ${backend} · rendition: ${rendition} · quality: ${quality} · ` +
+    `rate: ${player.playbackRate}x · video: ${player.videoEnabled ? 'on' : 'off'} · stream: demo`;
   playButton.textContent = state === 'playing' ? 'Pause' : state === 'ended' ? 'Restart' : 'Play';
+}
+
+function syncQualitySelect(): void {
+  const quality = player.quality;
+  qualitySelect.value = quality === 'auto' ? 'auto' : String(quality);
 }
 
 const player = new YumeStream({ url: WS_URL, streamId: 'demo', canvas });
@@ -42,6 +54,20 @@ player.on('info', (info) => {
   );
   seekSlider.max = String(a.duration);
   seekSlider.value = String(player.position);
+
+  // Fill the quality list from the stream's rendition ladder.
+  const current = player.quality;
+  qualitySelect.replaceChildren(new Option('Auto', 'auto'));
+  for (const r of a.renditions) {
+    qualitySelect.add(new Option(`${r.width}x${r.height} · ${Math.round(r.bitrate / 1000)} kbps`, String(r.index)));
+  }
+  qualitySelect.value = current === 'auto' ? 'auto' : String(current);
+  updateStatus();
+});
+
+player.on('quality', (q) => {
+  log(`quality -> rendition ${q.rendition} (${Math.round(q.bitrate / 1000)} kbps, ${q.auto ? 'auto' : 'manual'})`);
+  syncQualitySelect();
   updateStatus();
 });
 
@@ -78,6 +104,30 @@ seekSlider.addEventListener('change', () => {
 
 volumeSlider.addEventListener('input', () => {
   player.setVolume(Number(volumeSlider.value));
+});
+
+qualitySelect.addEventListener('change', () => {
+  const value = qualitySelect.value === 'auto' ? 'auto' : Number(qualitySelect.value);
+  log(`quality select -> ${value}`);
+  try {
+    player.setQuality(value);
+  } catch (err) {
+    log(`setQuality failed: ${String(err)}`);
+  }
+  updateStatus();
+});
+
+rateSelect.addEventListener('change', () => {
+  const rate = Number(rateSelect.value);
+  player.setPlaybackRate(rate);
+  log(`rate -> ${rate}x`);
+  updateStatus();
+});
+
+videoCheckbox.addEventListener('change', () => {
+  player.setVideoEnabled(videoCheckbox.checked);
+  log(`video -> ${videoCheckbox.checked ? 'on' : 'off'}`);
+  updateStatus();
 });
 
 function updateTimeDisplay(): void {

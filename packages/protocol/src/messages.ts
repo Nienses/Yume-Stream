@@ -30,8 +30,14 @@ export interface SeekMessage {
 /** Client -> server: pick a rendition, or null for automatic (ABR). */
 export interface SelectRenditionMessage {
   type: 'selectRendition';
-  /** Rendition index from StreamAttributes.renditions, or null for auto. */
+  /** Rendition index from StreamAttributes.renditions, or null for the automatic default. */
   index: number | null;
+  /**
+   * Position on the effective timeline, in seconds, where the new rendition
+   * should start. The client sends its current playback position. When it is
+   * omitted, the server uses its current video position.
+   */
+  time?: number;
 }
 
 /** Client -> server: install, append or clear this session's interrupt instructions. */
@@ -52,13 +58,27 @@ export interface RequestSubtitleMessage {
   trackId: SubtitleTrackId;
 }
 
+/**
+ * Client -> server: playback progress, used for flow control.
+ * The server sends media only up to `time` plus a small lead, so a client
+ * that stops or pauses is not flooded with data.
+ */
+export interface ProgressMessage {
+  type: 'progress';
+  /** Current position on the effective timeline, in seconds. */
+  time: number;
+  /** True while playback is paused (the server keeps a smaller lead). */
+  paused?: boolean;
+}
+
 export type ClientMessage =
   | HelloMessage
   | SeekMessage
   | SelectRenditionMessage
   | ScheduleMessage
   | CancelInstructionMessage
-  | RequestSubtitleMessage;
+  | RequestSubtitleMessage
+  | ProgressMessage;
 
 /** Server -> client: session accepted. */
 export interface WelcomeMessage {

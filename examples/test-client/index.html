@@ -59,6 +59,14 @@
         align-items: center;
         gap: 6px;
       }
+      select {
+        padding: 6px 8px;
+        font-size: 13px;
+        background: #1f2430;
+        color: #e8eaf0;
+        border: 1px solid #333b4a;
+        border-radius: 4px;
+      }
       #status {
         margin: 12px 0 4px;
         font-size: 13px;
@@ -86,6 +94,25 @@
       <input id="seek" type="range" min="0" max="0" step="0.01" value="0" />
       <span id="time">0.00 / 0.00</span>
       <label>Volume <input id="volume" type="range" min="0" max="1" step="0.01" value="1" /></label>
+    </div>
+    <div class="controls">
+      <label>
+        Quality
+        <select id="quality">
+          <option value="auto">Auto</option>
+        </select>
+      </label>
+      <label>
+        Speed
+        <select id="rate">
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x</option>
+          <option value="1.25">1.25x</option>
+          <option value="1.5">1.5x</option>
+          <option value="2">2x</option>
+        </select>
+      </label>
+      <label><input id="video-enabled" type="checkbox" checked /> Video</label>
     </div>
     <p id="status">Connecting...</p>
     <pre id="log"></pre>

@@ -16,11 +16,17 @@ export interface EncodeOptions {
   filePath: string;
   /** Start position in the source's own media time, in seconds. */
   startTime: number;
+  /** Encode only this many seconds from startTime (default: until the end). */
+  duration?: number;
   fps: number;
+  hasVideo?: boolean;
   hasAudio: boolean;
   gopSeconds: number;
   videoBitrate: string;
   audioBitrate: string;
+  /** Scale the video to this size. Default: source size. */
+  width?: number;
+  height?: number;
 }
 
 export interface EncodedPacket {
@@ -44,11 +50,16 @@ function parseRate(text: string, fallback: number): number {
 
 function videoArgs(options: EncodeOptions): string[] {
   const gop = Math.max(1, Math.round(options.fps * options.gopSeconds));
+  const scale =
+    options.width !== undefined && options.height !== undefined
+      ? ['-vf', `scale=${options.width}:${options.height}:flags=bilinear`]
+      : [];
   return [
     '-hide_banner', '-loglevel', 'error',
-    ...(options.startTime > 0 ? ['-ss', options.startTime.toFixed(3)] : []),
+    ...(options.startTime > 0 ? ['-ss', options.startTime.toFixed(6)] : []),
     '-i', options.filePath,
     '-map', '0:v:0', '-an',
+    ...scale,
     '-c:v', 'libx264',
     '-preset', 'veryfast',
     // No B-frames and no lookahead: decode order = presentation order.
@@ -63,6 +74,7 @@ function videoArgs(options: EncodeOptions): string[] {
     '-x264-params', 'aud=1',
     '-pix_fmt', 'yuv420p',
     '-r', String(options.fps),
+    ...(options.duration !== undefined ? ['-t', options.duration.toFixed(6)] : []),
     '-f', 'h264', 'pipe:1',
   ];
 }
@@ -70,7 +82,7 @@ function videoArgs(options: EncodeOptions): string[] {
 function audioArgs(options: EncodeOptions): string[] {
   return [
     '-hide_banner', '-loglevel', 'error',
-    ...(options.startTime > 0 ? ['-ss', options.startTime.toFixed(3)] : []),
+    ...(options.startTime > 0 ? ['-ss', options.startTime.toFixed(6)] : []),
     '-i', options.filePath,
     '-map', '0:a:0', '-vn',
     '-c:a', 'libopus',
@@ -78,6 +90,7 @@ function audioArgs(options: EncodeOptions): string[] {
     '-ac', '2',
     '-b:a', options.audioBitrate,
     '-frame_duration', '20',
+    ...(options.duration !== undefined ? ['-t', options.duration.toFixed(6)] : []),
     '-f', 'ogg', 'pipe:1',
   ];
 }
@@ -95,12 +108,14 @@ function collectStderr(proc: ChildProcess): () => string {
  * the first frame. Gives the H.264 codec string for stream attributes before
  * any viewer connects.
  */
-export async function probeVideoCodec(options: Omit<EncodeOptions, 'hasAudio' | 'audioBitrate'>): Promise<{
+export async function probeVideoCodec(
+  options: Omit<EncodeOptions, 'hasAudio' | 'audioBitrate' | 'duration'>,
+): Promise<{
   codec: string;
   avcC: Uint8Array;
 }> {
   const args = [
-    ...videoArgs({ ...options, hasAudio: false, audioBitrate: '128k' }),
+    ...videoArgs({ ...options, hasVideo: true, hasAudio: false, audioBitrate: '128k' }),
   ];
   // Replace the output target with one we capture.
   args[args.length - 1] = 'pipe:1';
@@ -145,7 +160,8 @@ export async function* encodeStream(options: EncodeOptions): AsyncGenerator<Enco
   const queue: EncodedPacket[] = [];
   let wake: (() => void) | null = null;
   let error: Error | null = null;
-  let producers = options.hasAudio ? 2 : 1;
+  const hasVideo = options.hasVideo !== false;
+  let producers = (hasVideo ? 1 : 0) + (options.hasAudio ? 1 : 0);
   let finished = false;
   const processes: ChildProcess[] = [];
 
@@ -180,7 +196,7 @@ export async function* encodeStream(options: EncodeOptions): AsyncGenerator<Enco
   const startUs = Math.round(options.startTime * 1_000_000);
 
   // ---- Video ----
-  {
+  if (hasVideo) {
     const proc = spawn('ffmpeg', videoArgs(options), { stdio: ['ignore', 'pipe', 'pipe'] });
     processes.push(proc);
     const stderr = collectStderr(proc);
