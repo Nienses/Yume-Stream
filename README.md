@@ -1,0 +1,207 @@
+# Yume-Stream
+
+Yume-Stream is an open-source, interruptable media streaming library.
+The server is a Node.js library. The client is a browser library.
+The code is TypeScript for both sides.
+
+The main idea: Yume-Stream does not play a fixed manifest.
+The server builds the media stream live from a timeline plan.
+A plan change (an *interrupt*) can add, replace or mute parts of the stream
+while playback continues. A viewer does not need a reload or a restart.
+
+## Status
+
+**Step 0: skeleton.** This repository holds the project layout, the shared
+protocol package and this README. The working pipeline is built in the
+steps listed under [Roadmap](#roadmap).
+
+## Principles
+
+- **Live, interruptable stream.** Media data is produced as it is requested.
+  The stream is not a pre-cut playlist.
+- **Full control over the media.** Playback controls, quality, subtitles,
+  filters and screenshot are part of the library API.
+- **Open source.** MIT license. Small dependencies whose code we can read
+  and understand.
+- **Interrupts at two scopes.**
+  - **Video-level:** a persistent rule stored on the stream. Every viewer
+    meets it when playback reaches that point.
+  - **Session-level:** an instruction from one client. It changes only that
+    viewer's session, not the stream and not other viewers.
+- **Every viewer watches on their own.** Yume-Stream v1 is a normal video
+  stream (like a video on demand site), not a live broadcast. Each viewer
+  has a separate position and a separate session schedule.
+- **Modular.** Each part (protocol, server, client, subtitles, renderer,
+  filters) is a small module with a clear job, so more can be added later.
+
+## How it works
+
+```
+ Viewer browser                      Yume-Stream server                     ffmpeg
+ ┌───────────────────┐   WebSocket   ┌───────────────────────┐   pipes    ┌────────────┐
+ │ @yume-stream/client│◄────────────►│ @yume-stream/server   │◄──────────►│ libx264    │
+ │ WebCodecs decode   │ JSON control  │ streams, sessions      │  H.264    │ libopus    │
+ │ WebGPU / WebGL     │ binary media  │ timeline plan engine   │  Opus     │ ffprobe    │
+ │ canvas + subtitles │               │ encode cache, ladder   │           └────────────┘
+ └───────────────────┘               └───────────────────────┘
+```
+
+### Server (`@yume-stream/server`)
+
+- Opens its own HTTP + WebSocket server (`createYumeServer`).
+- A **stream** has an ID, a main video source, a shared **rendition ladder**
+  (e.g. 1080p / 720p / 480p) and zero or more subtitle tracks.
+- A viewer connects with a WebSocket. Each connection is one **session**.
+  Active streams can list their attributes to their owner.
+- Media sources are files registered on the server by the owner. Clients
+  refer to sources by ID only and can not give file paths or URLs.
+- ffmpeg (system dependency, `libx264` + `libopus`) probes, encodes and
+  produces H.264 access units and Opus packets. No MSE/fMP4 is used.
+- A track (audio or video) can be **muted, replaced or extended** on a
+  buffer (ring-buffer style) without stopping the stream or restarting it.
+- Stream attributes (duration, quality list, tracks, timeline pieces and
+  interrupts) are computed at stream start and again at every interrupt,
+  and sent to clients.
+
+### Interrupts
+
+All instruction times are in seconds on the main source's timeline.
+Tracks are `video` or `audio`.
+
+| Instruction | Effect | Duration |
+|---|---|---|
+| `mute` | Turn a track of a source off from `from` to `to`. Audio is silence, video holds its last frame. | Same |
+| `insert` (splice) | Play another source at `at`. The main timeline waits at `at` and continues after the insert. | Grows by the insert length |
+| `cut` | Replace the range `[at, at + duration)` of a track with another source. The main source keeps running under it. | Same |
+
+Example session schedule from a client:
+
+```json
+{
+  "instructions": [
+    { "type": "mute", "track": "audio", "sourceId": "main", "from": 720, "to": 780 },
+    { "type": "insert", "at": 1020, "sourceId": "clip-a" },
+    { "type": "cut", "track": "video", "sourceId": "main", "at": 1500, "duration": 10,
+      "with": { "sourceId": "clip-b", "in": 5 } }
+  ]
+}
+```
+
+Session instructions must arrive before playback reaches their point.
+If one arrives late, the server encodes the extra source on demand;
+this causes a short delay.
+
+Each plan change increases the **epoch**. Media packets carry the epoch
+they belong to. On a change, the client drops buffered packets from the
+old epoch and continues with the new plan at once.
+
+### Client (`@yume-stream/client`)
+
+- Import the package, create the client with a server URL, a stream ID
+  and a canvas, then call methods such as `connect`, `play`, `pause`,
+  `seek`, `setVolume`, `setPlaybackRate`, `setQuality`, `setVideoEnabled`,
+  `setSubtitleTrack`, `addFilter`, `postProcess`, `screenshot` and
+  `applySchedule`.
+- Every action is an API call with a result. The developer connects it
+  to their own buttons.
+- **Transport:** WebSocket. Control messages are JSON. Media packets are
+  binary frames with a 32-byte header (see `@yume-stream/protocol`).
+- **Decode:** WebCodecs (`VideoDecoder` for H.264, `AudioDecoder` for Opus).
+- **Render:** the video frame, optional WGSL post-processing on WebGPU,
+  then subtitles on a virtual canvas, then one copy to the real canvas.
+  - WebGPU available: post-processing runs before the frame is drawn.
+  - No WebGPU: WebGL fallback. Video and subtitles work; post-processing
+    is disabled.
+- **Post-processing:** `postProcess('wgsl', ...)` takes WGSL code.
+  Built-in filters (`saturation`, `brightness`, `contrast`, ...) are in
+  the core. GLSL is not used.
+- **Subtitles:** ASS/SSA with SubtitlesOctopus (libass in a Web Worker),
+  SRT and VTT with a small built-in renderer. Several tracks per stream,
+  chosen by the client. Subtitles are also available as timed text cues.
+- **Screenshot:** returns base64. Option `includeSubtitles` selects with or
+  without subtitles. The image is taken from the virtual-canvas inputs,
+  not from the physical canvas.
+- **Quality:** live bitrate/quality selection from measured bandwidth
+  (ABR), plus manual selection.
+- **Stream info:** the server sends the stream info unchanged. The client
+  shows past, active and planned interrupts only if the developer asks.
+- **Controls:** volume/mute, playback rate, pause/resume, seek, rendition
+  selection, video on/off, and filters.
+
+## Repository layout
+
+```
+yume-stream/
+├── README.md
+├── LICENSE                  MIT
+├── package.json             npm workspaces
+├── tsconfig.base.json
+├── packages/
+│   ├── protocol/            @yume-stream/protocol
+│   │   └── src/
+│   │       ├── ids.ts       ID types
+│   │       ├── timeline.ts  instructions, rules, timeline pieces
+│   │       ├── attributes.ts stream/source/rendition attributes, stream info
+│   │       ├── packet.ts    binary packet header encode/decode
+│   │       ├── messages.ts  JSON control messages
+│   │       └── index.ts
+│   ├── server/              @yume-stream/server (skeleton)
+│   │   └── src/index.ts
+│   └── client/              @yume-stream/client (skeleton)
+│       └── src/index.ts
+└── examples/                test server and test page (added with the first working pipeline)
+```
+
+## Getting started
+
+```bash
+npm install
+npm run build
+```
+
+### Requirements
+
+- Node.js 20 or newer (tested on Node 26).
+- `ffmpeg` and `ffprobe` in `PATH`, with `libx264` and `libopus`.
+- A Chromium browser (Chrome or Edge) with WebCodecs. WebGPU enables
+  post-processing.
+
+## Roadmap
+
+- [x] **Step 0:** plan, README, license, monorepo skeleton, protocol types.
+- [ ] **Step 1:** server core: HTTP + WebSocket server, streams and sessions,
+  ffmpeg pipeline (H.264 + Opus), packetization; small test server.
+- [ ] **Step 2:** client core: WebSocket transport, WebCodecs decode,
+  WebGPU render, WebGL fallback; small test page.
+- [ ] **Step 3:** playback controls, quality ladder and ABR.
+- [ ] **Step 4:** interrupt engine: video-level rules and session schedules.
+- [ ] **Step 5:** subtitles: ASS (SubtitlesOctopus), SRT/VTT renderer, cue API.
+- [ ] **Step 6:** post-processing filters, screenshot, subtitles overlay composition.
+- [ ] **Step 7:** examples, tests, HLS support (later stage).
+
+## Design decisions (v1)
+
+- Codec: H.264 video (no B-frames, IDR forced at known interrupt points),
+  Opus audio at 48 kHz.
+- Quality: shared rendition ladder, shared encode and cache; sessions have
+  independent positions.
+- Transport: WebSocket binary; control messages are JSON; media packets use
+  the binary header in `packages/protocol/src/packet.ts`.
+- Session instructions arrive in advance; late ones trigger on-demand
+  encoding of the extra source.
+- ASS/SSA via SubtitlesOctopus; SRT/VTT via a built-in renderer.
+- Screenshot from virtual-canvas inputs, base64 result.
+- Packages: `@yume-stream/protocol`, `@yume-stream/server`,
+  `@yume-stream/client`.
+- Out of scope for v1: HLS input/output, live sources, full Firefox/Safari
+  support (best effort only).
+
+## Credits and third-party code
+
+- [SubtitlesOctopus](https://github.com/libass/JavascriptSubtitlesOctopus)
+  (MIT) for ASS/SSA rendering, uses libass compiled to WebAssembly.
+- [ffmpeg](https://ffmpeg.org/) as an external system tool (not bundled).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
