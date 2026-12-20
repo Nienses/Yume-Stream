@@ -8,7 +8,8 @@ import type { InterruptInfo, TimelinePiece } from './timeline.js';
  */
 
 export interface VideoTrackAttributes {
-  codec: 'avc1';
+  /** WebCodecs codec string, e.g. "avc1.64001e". */
+  codec: string;
   width: number;
   height: number;
   frameRate: number;
@@ -61,7 +62,8 @@ export interface StreamAttributes {
   /** Main timeline position where the current epoch starts, in seconds. */
   startTime: number;
   video: VideoTrackAttributes;
-  audio: AudioTrackAttributes;
+  /** Null when the stream has no audio track. */
+  audio: AudioTrackAttributes | null;
   renditions: RenditionAttributes[];
   subtitles: SubtitleTrackAttributes[];
   sources: SourceAttributes[];

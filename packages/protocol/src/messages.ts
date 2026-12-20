@@ -89,6 +89,12 @@ export interface SubtitleMessage {
   data: string;
 }
 
+/** Server -> client: the encoder reached the end of the stream for this epoch. */
+export interface EndMessage {
+  type: 'end';
+  epoch: number;
+}
+
 /** Server -> client: error report. */
 export interface ErrorMessage {
   type: 'error';
@@ -101,6 +107,7 @@ export type ServerMessage =
   | InfoMessage
   | InterruptMessage
   | SubtitleMessage
+  | EndMessage
   | ErrorMessage;
 
 /** Parse a JSON control frame into a client message; returns null on bad input. */

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Yume-Stream test client</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        margin: 20px;
+        background: #14161a;
+        color: #e8eaf0;
+      }
+      h1 {
+        font-size: 18px;
+        font-weight: 600;
+        margin: 0 0 12px;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        max-width: 960px;
+        aspect-ratio: 16 / 9;
+        background: #000;
+        border-radius: 6px;
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        max-width: 960px;
+        margin-top: 12px;
+      }
+      button {
+        padding: 8px 18px;
+        font-size: 14px;
+        background: #3b82f6;
+        color: #fff;
+        border: 0;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #2563eb;
+      }
+      #seek {
+        flex: 1;
+        min-width: 200px;
+      }
+      #time {
+        font-variant-numeric: tabular-nums;
+        min-width: 110px;
+        font-size: 13px;
+      }
+      label {
+        font-size: 13px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      #status {
+        margin: 12px 0 4px;
+        font-size: 13px;
+        color: #9aa3b2;
+      }
+      #log {
+        max-width: 960px;
+        max-height: 180px;
+        overflow: auto;
+        margin: 0;
+        padding: 10px;
+        background: #0b0d10;
+        border-radius: 4px;
+        font-size: 12px;
+        line-height: 1.5;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Yume-Stream test client</h1>
+    <canvas id="video" width="1280" height="720"></canvas>
+    <div class="controls">
+      <button id="play" type="button">Play</button>
+      <input id="seek" type="range" min="0" max="0" step="0.01" value="0" />
+      <span id="time">0.00 / 0.00</span>
+      <label>Volume <input id="volume" type="range" min="0" max="1" step="0.01" value="1" /></label>
+    </div>
+    <p id="status">Connecting...</p>
+    <pre id="log"></pre>
+    <script type="module" src="./dist/main.js"></script>
+  </body>
+</html>

@@ -1,33 +1,492 @@
 /**
  * @yume-stream/client
  *
- * Browser client package. This is the skeleton from Step 0; the working
- * pipeline is added in the next steps.
- *
- * Planned modules:
- *   client.ts        YumeStream: connect, play/pause, seek, events, controls
- *   transport.ts     WebSocket transport: JSON control frames + binary media frames
- *   decoder.ts       WebCodecs VideoDecoder/AudioDecoder per track
- *   clock.ts         playback clock, audio output, buffering
- *   renderer.ts      frame scheduling, virtual canvas, physical canvas, screenshot
- *   webgpu.ts        WebGPU path: video frame + WGSL post-processing
- *   webgl.ts         WebGL fallback: video frame only, post-processing off
- *   filters.ts       built-in filters (saturation, brightness, contrast, ...)
- *   subtitles/       ASS via SubtitlesOctopus; SRT/VTT built-in renderer; cue API
- *   interrupts.ts    sends session schedules, applies epoch changes
- *   abr.ts           live bitrate/quality selection from bandwidth estimates
+ * Browser client: WebSocket transport, WebCodecs decoding (H.264 + Opus),
+ * WebGPU / WebGL2 rendering and the playback clock.
  */
 
-import type { StreamId } from '@yume-stream/protocol';
+import {
+  PACKET_VERSION,
+  PacketFlags,
+  PacketTrack,
+  PROTOCOL_VERSION,
+  type ClientMessage,
+  type PacketHeader,
+  type ServerMessage,
+  type StreamId,
+  type StreamInfo,
+} from '@yume-stream/protocol';
+import { AudioOutput } from './audio.js';
+import { createRenderer, type FrameRenderer, type RenderBackend } from './renderer.js';
+import { StreamTransport } from './transport.js';
 
-export const CLIENT_VERSION = '0.0.0';
+export type { RenderBackend } from './renderer.js';
 
-/** Placeholder type; the real client API arrives in Step 2. */
-export interface YumeClientOptions {
-  /** Server base URL, e.g. "ws://localhost:8080". */
+export type PlaybackState = 'idle' | 'playing' | 'paused' | 'ended';
+
+export interface YumeStreamOptions {
+  /** WebSocket URL of the server, e.g. "ws://localhost:8080/ws". */
   url: string;
   /** Stream to play. */
   streamId: StreamId;
-  /** Canvas that receives the final image. */
+  /** Canvas that receives the image. The client sets its size to the video size. */
   canvas: HTMLCanvasElement;
+  /** Optional token passed to the server's connection validator. */
+  token?: string;
+  /** Start position on the effective timeline, in seconds. Default 0. */
+  startTime?: number;
+}
+
+export interface YumeEventMap {
+  /** Full stream state: sent on connect and after every plan change (new epoch). */
+  info: StreamInfo;
+  state: PlaybackState;
+  ended: undefined;
+  error: Error;
+}
+
+interface BufferedFrame {
+  frame: VideoFrame;
+  tsUs: number;
+  durUs: number;
+}
+
+export class YumeStream {
+  private readonly options: YumeStreamOptions;
+  private readonly output = new AudioOutput();
+  private transport: StreamTransport | null = null;
+  private renderer: FrameRenderer | null = null;
+
+  private info: StreamInfo | null = null;
+  private currentEpoch = 0;
+  private playbackState: PlaybackState = 'idle';
+  private durationUs = 0;
+  private pausedPositionUs = 0;
+  private endedReceived = false;
+  private endedEmitted = false;
+  private autoPlayOnInfo = false;
+
+  private videoDecoder: VideoDecoder | null = null;
+  private audioDecoder: AudioDecoder | null = null;
+  private videoConfigured = false;
+  private audioConfigured = false;
+  private frames: BufferedFrame[] = [];
+  private renderedFrame: BufferedFrame | null = null;
+
+  private rafId = 0;
+  private destroyed = false;
+  private connectResolve: (() => void) | null = null;
+  private connectReject: ((err: Error) => void) | null = null;
+
+  private readonly listeners = new Map<keyof YumeEventMap, Set<(payload: unknown) => void>>();
+
+  constructor(options: YumeStreamOptions) {
+    this.options = options;
+  }
+
+  // ---- Public API ----
+
+  /** Open the connection and start receiving the stream. Resolves after the server welcome. */
+  async connect(): Promise<void> {
+    if (this.transport) throw new Error('Already connected');
+    if (!('VideoDecoder' in window)) {
+      throw new Error('WebCodecs (VideoDecoder) is not available in this browser');
+    }
+    this.renderer = await createRenderer(this.options.canvas);
+
+    const transport = new StreamTransport(this.options.url, {
+      onMessage: (message) => this.onMessage(message),
+      onPacket: (header, payload) => this.onPacket(header, payload),
+      onClose: (code, reason) => this.onClose(code, reason),
+    });
+    this.transport = transport;
+
+    const welcomed = new Promise<void>((resolve, reject) => {
+      this.connectResolve = resolve;
+      this.connectReject = reject;
+    });
+
+    await transport.connect();
+    if (this.destroyed) return;
+
+    const hello: ClientMessage = {
+      type: 'hello',
+      protocol: PROTOCOL_VERSION,
+      streamId: this.options.streamId,
+      ...(this.options.token !== undefined ? { token: this.options.token } : {}),
+      ...(this.options.startTime !== undefined ? { startTime: this.options.startTime } : {}),
+    };
+    transport.send(hello);
+    this.rafId = requestAnimationFrame(this.tick);
+
+    await welcomed;
+  }
+
+  /** Start or resume playback. Audio is enabled here, so call it from a user gesture. */
+  async play(): Promise<void> {
+    if (!this.info || this.destroyed || this.playbackState === 'playing') return;
+    if (this.playbackState === 'ended') {
+      // Restart from the beginning: ask the server for a fresh plan at time 0,
+      // then start playing when the new info arrives.
+      this.seekInternal(0);
+      this.autoPlayOnInfo = true;
+      return;
+    }
+    await this.startPlayback(this.positionUs);
+  }
+
+  pause(): void {
+    if (this.playbackState !== 'playing') return;
+    this.pausedPositionUs = this.positionUs;
+    this.output.pause();
+    this.setState('paused');
+  }
+
+  /** Jump to a time in seconds on the effective timeline. */
+  seek(time: number): void {
+    if (!this.info || this.destroyed) return;
+    this.seekInternal(time);
+  }
+
+  setVolume(value: number): void {
+    this.output.setVolume(value);
+  }
+
+  on<E extends keyof YumeEventMap>(event: E, listener: (payload: YumeEventMap[E]) => void): () => void {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    const wrapped = listener as (payload: unknown) => void;
+    set.add(wrapped);
+    return () => {
+      set.delete(wrapped);
+    };
+  }
+
+  /** Current position on the effective timeline, in seconds. */
+  get position(): number {
+    return this.positionUs / 1_000_000;
+  }
+
+  /** Effective timeline length in seconds (0 until the first info arrives). */
+  get duration(): number {
+    return this.durationUs / 1_000_000;
+  }
+
+  get state(): PlaybackState {
+    return this.playbackState;
+  }
+
+  get backend(): RenderBackend | null {
+    return this.renderer?.backend ?? null;
+  }
+
+  get streamInfo(): StreamInfo | null {
+    return this.info;
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    cancelAnimationFrame(this.rafId);
+    this.transport?.close();
+    this.transport = null;
+    this.resetMedia();
+    if (this.videoDecoder && this.videoDecoder.state !== 'closed') this.videoDecoder.close();
+    if (this.audioDecoder && this.audioDecoder.state !== 'closed') this.audioDecoder.close();
+    this.output.close();
+    this.renderer?.destroy();
+    this.renderer = null;
+  }
+
+  // ---- Internals ----
+
+  private get positionUs(): number {
+    if (this.playbackState === 'playing') {
+      const clock = this.output.clockUs();
+      if (clock !== null) return Math.min(clock, this.durationUs);
+      return Math.min(this.pausedPositionUs, this.durationUs);
+    }
+    return Math.min(this.pausedPositionUs, this.durationUs);
+  }
+
+  private async startPlayback(mediaUs: number): Promise<void> {
+    try {
+      await this.output.start(mediaUs);
+    } catch (err) {
+      this.emit('error', err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+    if (this.destroyed) return;
+    this.setState('playing');
+  }
+
+  private seekInternal(time: number): void {
+    if (!this.info) return;
+    const maxTime = Math.max(0, this.durationUs / 1_000_000 - 0.05);
+    const clamped = Math.min(Math.max(0, time), maxTime);
+    this.autoPlayOnInfo = this.playbackState === 'playing';
+    this.resetMedia();
+    this.pausedPositionUs = clamped * 1_000_000;
+    this.transport?.send({ type: 'seek', time: clamped });
+  }
+
+  private setState(next: PlaybackState): void {
+    if (this.playbackState === next) return;
+    this.playbackState = next;
+    this.emit('state', next);
+  }
+
+  private emit<E extends keyof YumeEventMap>(event: E, payload: YumeEventMap[E]): void {
+    const set = this.listeners.get(event);
+    if (!set) return;
+    for (const listener of [...set]) {
+      try {
+        (listener as (value: YumeEventMap[E]) => void)(payload);
+      } catch (err) {
+        console.error(`[YumeStream] "${event}" listener failed:`, err);
+      }
+    }
+  }
+
+  // ---- Server messages ----
+
+  private onMessage(message: ServerMessage): void {
+    switch (message.type) {
+      case 'welcome':
+        this.connectResolve?.();
+        this.connectResolve = null;
+        this.connectReject = null;
+        break;
+      case 'info':
+        this.onInfo(message.info);
+        break;
+      case 'end':
+        if (message.epoch === this.currentEpoch) this.endedReceived = true;
+        break;
+      case 'error': {
+        const error = new Error(`${message.code}: ${message.message}`);
+        if (this.connectReject) {
+          const reject = this.connectReject;
+          this.connectReject = null;
+          this.connectResolve = null;
+          reject(error);
+        }
+        this.emit('error', error);
+        break;
+      }
+      default:
+        // interrupt and subtitle messages arrive in later steps.
+        break;
+    }
+  }
+
+  private onInfo(info: StreamInfo): void {
+    const wasPlaying = this.playbackState === 'playing';
+    const autoPlay = wasPlaying || this.autoPlayOnInfo;
+    this.autoPlayOnInfo = false;
+
+    const startUs = info.attributes.startTime * 1_000_000;
+    this.info = info;
+    this.currentEpoch = info.attributes.epoch;
+    this.durationUs = info.attributes.duration * 1_000_000;
+
+    this.resetMedia();
+    this.pausedPositionUs = Math.min(Math.max(0, startUs), this.durationUs);
+
+    if (autoPlay) {
+      void this.startPlayback(this.pausedPositionUs);
+    } else if (!wasPlaying && this.playbackState === 'ended') {
+      this.setState('paused');
+    }
+
+    this.emit('info', info);
+  }
+
+  // ---- Media packets ----
+
+  private onPacket(header: PacketHeader, payload: Uint8Array): void {
+    if (header.version !== PACKET_VERSION) return;
+    if (header.epoch !== this.currentEpoch) return; // packet from an old plan
+    const isConfig = (header.flags & PacketFlags.Config) !== 0;
+    const isKeyframe = (header.flags & PacketFlags.Keyframe) !== 0;
+
+    if (header.track === PacketTrack.Video) {
+      if (isConfig) this.configureVideo(payload);
+      else this.decodeVideo(payload, header, isKeyframe);
+    } else if (header.track === PacketTrack.Audio) {
+      if (isConfig) this.configureAudio(payload);
+      else this.decodeAudio(payload, header);
+    }
+  }
+
+  private configureVideo(avcC: Uint8Array): void {
+    if (!this.info) return;
+    if (!this.videoDecoder) {
+      this.videoDecoder = new VideoDecoder({
+        output: (frame) => this.onVideoFrame(frame),
+        error: (err) => this.emit('error', err),
+      });
+    }
+    try {
+      if (this.videoDecoder.state === 'configured') this.videoDecoder.reset();
+      const video = this.info.attributes.video;
+      this.videoDecoder.configure({
+        codec: video.codec,
+        codedWidth: video.width,
+        codedHeight: video.height,
+        optimizeForLatency: true,
+        // AVC codec registration: packets are Annex B, so no avcC description is needed.
+        avc: { format: 'annexb' },
+      } as VideoDecoderConfig);
+      this.videoConfigured = true;
+    } catch (err) {
+      this.emit('error', err instanceof Error ? err : new Error(String(err)));
+    }
+    void avcC;
+  }
+
+  private configureAudio(opusHead: Uint8Array): void {
+    if (!this.info) return;
+    if (!this.audioDecoder) {
+      this.audioDecoder = new AudioDecoder({
+        output: (data) => this.output.enqueue(data),
+        error: (err) => this.emit('error', err),
+      });
+    }
+    try {
+      if (this.audioDecoder.state === 'configured') this.audioDecoder.reset();
+      this.audioDecoder.configure({
+        codec: 'opus',
+        sampleRate: 48000,
+        numberOfChannels: this.info.attributes.audio?.channels ?? 2,
+        description: new Uint8Array(opusHead),
+      });
+      this.audioConfigured = true;
+    } catch (err) {
+      this.emit('error', err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  private decodeVideo(data: Uint8Array, header: PacketHeader, keyframe: boolean): void {
+    if (!this.videoDecoder || !this.videoConfigured) return;
+    try {
+      this.videoDecoder.decode(
+        new EncodedVideoChunk({
+          type: keyframe ? 'key' : 'delta',
+          timestamp: header.timestampUs,
+          duration: header.durationUs,
+          data: new Uint8Array(data),
+        }),
+      );
+    } catch (err) {
+      this.emit('error', err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  private decodeAudio(data: Uint8Array, header: PacketHeader): void {
+    if (!this.audioDecoder || !this.audioConfigured) return;
+    try {
+      this.audioDecoder.decode(
+        new EncodedAudioChunk({
+          type: 'key',
+          timestamp: header.timestampUs,
+          duration: header.durationUs,
+          data: new Uint8Array(data),
+        }),
+      );
+    } catch (err) {
+      this.emit('error', err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  private onVideoFrame(frame: VideoFrame): void {
+    const frameRate = this.info?.attributes.video.frameRate ?? 30;
+    const durUs = frame.duration ?? Math.round(1_000_000 / frameRate);
+    this.frames.push({ frame, tsUs: frame.timestamp, durUs });
+  }
+
+  private resetMedia(): void {
+    if (this.videoDecoder && this.videoDecoder.state === 'configured') this.videoDecoder.reset();
+    this.videoConfigured = false;
+    if (this.audioDecoder && this.audioDecoder.state === 'configured') this.audioDecoder.reset();
+    this.audioConfigured = false;
+    for (const buffered of this.frames) buffered.frame.close();
+    this.frames = [];
+    if (this.renderedFrame) {
+      this.renderedFrame.frame.close();
+      this.renderedFrame = null;
+    }
+    this.output.reset();
+    this.endedReceived = false;
+    this.endedEmitted = false;
+  }
+
+  // ---- Render loop ----
+
+  private readonly tick = (): void => {
+    if (this.destroyed) return;
+    this.rafId = requestAnimationFrame(this.tick);
+
+    const posUs = this.positionUs;
+    this.output.schedule();
+    this.renderAt(posUs);
+
+    if (
+      this.playbackState === 'playing' &&
+      this.endedReceived &&
+      !this.endedEmitted &&
+      posUs >= this.durationUs - 20_000
+    ) {
+      this.endedEmitted = true;
+      this.pausedPositionUs = this.durationUs;
+      this.output.pause();
+      this.setState('ended');
+      this.emit('ended', undefined);
+    }
+  };
+
+  private renderAt(posUs: number): void {
+    // Frames that ended before the current position were skipped (or are late).
+    while (this.frames.length > 0 && this.frames[0]!.tsUs + this.frames[0]!.durUs <= posUs) {
+      this.frames.shift()!.frame.close();
+    }
+
+    let chosenIndex = -1;
+    for (let i = 0; i < this.frames.length; i++) {
+      if (this.frames[i]!.tsUs <= posUs + 1_000) chosenIndex = i;
+      else break;
+    }
+    if (chosenIndex < 0) return;
+
+    const chosen = this.frames[chosenIndex]!;
+    if (chosen.frame !== this.renderedFrame?.frame && this.renderer) {
+      try {
+        this.renderer.render(chosen.frame);
+      } catch (err) {
+        this.emit('error', err instanceof Error ? err : new Error(String(err)));
+      }
+      if (this.renderedFrame) this.renderedFrame.frame.close();
+      this.renderedFrame = chosen;
+    }
+
+    const removed = this.frames.splice(0, chosenIndex + 1);
+    for (const buffered of removed) {
+      if (buffered.frame !== this.renderedFrame?.frame) buffered.frame.close();
+    }
+  }
+
+  private onClose(code: number, reason: string): void {
+    if (this.destroyed) return;
+    const error = new Error(`Connection closed (${code}${reason ? `: ${reason}` : ''})`);
+    if (this.connectReject) {
+      const reject = this.connectReject;
+      this.connectReject = null;
+      this.connectResolve = null;
+      reject(error);
+    }
+    this.emit('error', error);
+  }
 }

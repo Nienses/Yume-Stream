@@ -11,9 +11,20 @@ while playback continues. A viewer does not need a reload or a restart.
 
 ## Status
 
-**Step 0: skeleton.** This repository holds the project layout, the shared
-protocol package and this README. The working pipeline is built in the
-steps listed under [Roadmap](#roadmap).
+**Steps 0-2 are done: a working vertical slice.**
+
+- The server registers a video file as a source, creates a stream, opens a
+  WebSocket session and sends H.264 (libx264) and Opus (libopus) packets made
+  by ffmpeg. One rendition exists for now. A seek starts a new encoder at the
+  new position and raises the epoch.
+- The browser client connects, decodes with WebCodecs and renders on the
+  canvas with WebGPU when available (WebGL2 fallback). It supports play,
+  pause, seek, volume and restart after the end.
+- `examples/` holds a small test server and test page.
+
+The other features (quality ladder, ABR, interrupts, subtitles,
+post-processing, screenshot) are built in the next steps listed under
+[Roadmap](#roadmap).
 
 ## Principles
 
@@ -137,19 +148,34 @@ yume-stream/
 ├── package.json             npm workspaces
 ├── tsconfig.base.json
 ├── packages/
-│   ├── protocol/            @yume-stream/protocol
+│   ├── protocol/                @yume-stream/protocol
 │   │   └── src/
-│   │       ├── ids.ts       ID types
-│   │       ├── timeline.ts  instructions, rules, timeline pieces
-│   │       ├── attributes.ts stream/source/rendition attributes, stream info
-│   │       ├── packet.ts    binary packet header encode/decode
-│   │       ├── messages.ts  JSON control messages
+│   │       ├── ids.ts           ID types
+│   │       ├── timeline.ts      instructions, rules, timeline pieces
+│   │       ├── attributes.ts    stream/source/rendition attributes, stream info
+│   │       ├── packet.ts        binary packet header encode/decode
+│   │       ├── messages.ts      JSON control messages
 │   │       └── index.ts
-│   ├── server/              @yume-stream/server (skeleton)
-│   │   └── src/index.ts
-│   └── client/              @yume-stream/client (skeleton)
-│       └── src/index.ts
-└── examples/                test server and test page (added with the first working pipeline)
+│   ├── server/                  @yume-stream/server
+│   │   └── src/
+│   │       ├── server.ts        YumeServer, createYumeServer, sources and streams
+│   │       ├── session.ts       one WebSocket session, info/welcome/seek flow
+│   │       ├── encoder.ts       ffmpeg pipeline (libx264 + libopus), packets
+│   │       ├── probe.ts         ffprobe metadata
+│   │       ├── avc.ts           Annex B splitter, SPS/PPS -> avcC, codec string
+│   │       ├── ogg.ts           Ogg Opus reader, OpusHead, packet durations
+│   │       ├── ws.ts            minimal WebSocket server connection (RFC 6455)
+│   │       ├── stream.ts        stream state, attributes builder
+│   │       └── index.ts
+│   └── client/                  @yume-stream/client
+│       └── src/
+│           ├── index.ts         YumeStream (connect, play, pause, seek, events)
+│           ├── transport.ts     WebSocket transport
+│           ├── audio.ts         audio output and playback clock
+│           └── renderer.ts      WebGPU renderer, WebGL2 fallback
+└── examples/
+    ├── test-server/server.mjs   test media server + static page server
+    └── test-client/             index.html + main.ts test page
 ```
 
 ## Getting started
@@ -158,6 +184,18 @@ yume-stream/
 npm install
 npm run build
 ```
+
+### Try the example
+
+```bash
+npm run example
+```
+
+Then open <http://localhost:8081> in Chrome or Edge. The test server listens
+on port 8080 (`ws://localhost:8080/ws`, stream id `demo`) and creates
+`media/test.mp4` with ffmpeg if the file does not exist. Use `PORT`,
+`PAGE_PORT` and `MEDIA` environment variables to change the ports or the
+source file.
 
 ### Requirements
 
@@ -169,10 +207,10 @@ npm run build
 ## Roadmap
 
 - [x] **Step 0:** plan, README, license, monorepo skeleton, protocol types.
-- [ ] **Step 1:** server core: HTTP + WebSocket server, streams and sessions,
+- [x] **Step 1:** server core: HTTP + WebSocket server, streams and sessions,
   ffmpeg pipeline (H.264 + Opus), packetization; small test server.
-- [ ] **Step 2:** client core: WebSocket transport, WebCodecs decode,
-  WebGPU render, WebGL fallback; small test page.
+- [x] **Step 2:** client core: WebSocket transport, WebCodecs decode,
+  WebGPU render, WebGL2 fallback; small test page.
 - [ ] **Step 3:** playback controls, quality ladder and ABR.
 - [ ] **Step 4:** interrupt engine: video-level rules and session schedules.
 - [ ] **Step 5:** subtitles: ASS (SubtitlesOctopus), SRT/VTT renderer, cue API.
