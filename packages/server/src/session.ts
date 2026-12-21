@@ -13,6 +13,9 @@
  * rendition and sends a fresh video config packet (avcC). Because the
  * WebSocket delivers frames in order, the client switches its decoder at
  * that config packet and keeps playing.
+ *
+ * Audio segments are encoded independently (one ffmpeg run per segment), so
+ * every audio segment starts with its own OpusHead config packet.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -236,7 +239,6 @@ export class StreamSession {
     let sentRendition = -1;
     let videoFrame = clampFrame(startTime);
     let audioMs = Math.min(durationMs, Math.max(0, Math.floor((startTime * 1000) / AUDIO_STEP_MS) * AUDIO_STEP_MS));
-    let audioConfigSent = false;
     let endSent = false;
 
     try {
@@ -271,23 +273,23 @@ export class StreamSession {
           const endMs = Math.min((Math.floor(audioMs / gopMs) + 1) * gopMs, durationMs);
           const segment = await cache.getAudio(audioMs, endMs);
           if (!alive()) return;
-          if (!audioConfigSent) {
-            audioConfigSent = true;
-            await this.waitForSendWindow(audioMs * 1000, alive);
-            if (!alive()) return;
-            this.sendPacket(
-              {
-                track: 'audio',
-                config: true,
-                keyframe: false,
-                timestampUs: audioMs * 1000,
-                durationUs: 0,
-                payload: segment.config,
-              },
-              epoch,
-              rendition,
-            );
-          }
+          // Each segment is an independent Opus stream with its own OpusHead
+          // and pre-skip. Send the config before every segment so the client
+          // can flush and reconfigure its decoder at the segment start.
+          await this.waitForSendWindow(audioMs * 1000, alive);
+          if (!alive()) return;
+          this.sendPacket(
+            {
+              track: 'audio',
+              config: true,
+              keyframe: false,
+              timestampUs: audioMs * 1000,
+              durationUs: 0,
+              payload: segment.config,
+            },
+            epoch,
+            rendition,
+          );
           for (const packet of segment.packets) {
             await this.waitForSendWindow(packet.timestampUs + packet.durationUs, alive);
             if (!alive()) return;

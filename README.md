@@ -25,7 +25,7 @@ while playback continues. A viewer does not need a reload or a restart.
   quality selection and ABR (automatic quality from the buffered media lead).
   A small Worker timer keeps audio scheduling and progress reporting running
   when the tab is hidden in the background.
-- `examples/` holds a small test server (with a 3-step ladder) and test page.
+- `examples/` holds a small test server (with a 4-step ladder: 180p, 240p, 360p and a high-bitrate 1080p step) and test page.
 
 The other features (interrupts, subtitles, post-processing, screenshot) are
 built in the next steps listed under [Roadmap](#roadmap).
@@ -76,6 +76,11 @@ built in the next steps listed under [Roadmap](#roadmap).
   with an IDR frame) and 20 ms Opus packets of audio, on a shared time grid.
   Segments live in a per-stream cache (`cache.ts`), so sessions share them.
   Every rendition uses the same frame grid.
+- Each audio segment is encoded on its own, so it starts with its own OpusHead
+  and pre-skip. The server sends the audio config packet before every audio
+  segment. The client flushes its audio decoder, reconfigures it with the new
+  OpusHead and queues packets that arrive during the flush. This keeps the
+  segment boundaries clean (no click or drop at the 2 s grid).
 - A rendition switch does not bump the epoch and does not restart audio: the
   server restarts only the video cursor at the client's position with the new
   rendition and sends a fresh video config packet (avcC). The client switches

@@ -8,15 +8,31 @@
  * Run:  npm run example
  * Open: http://localhost:8081
  *
+ * Run on the local network:  npm run example -- --host --https
+ * Open: https://<this-machine-ip>:8081
+ *
+ * WebCodecs and AudioWorklet need a secure context. Browsers only allow them
+ * on localhost or HTTPS, so use --https for other devices.
+ *
  * Env:
  *   PORT       media server port (default 8080)
  *   PAGE_PORT  test page port  (default 8081)
  *   MEDIA      path to the source video (default media/test.mp4, auto-created)
+ *   HOST       listen address (default 127.0.0.1)
+ *
+ * Args:
+ *   --host            listen on all interfaces (0.0.0.0)
+ *   --host=<address>  listen on a specific address
+ *   --https           serve the test page and WebSocket over HTTPS/WSS
+ *                     (self-signed certificate, generated with openssl)
  */
 
 import { spawnSync } from 'node:child_process';
-import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { connect as connectTcp } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createYumeServer } from '@yume-stream/server';
@@ -27,7 +43,22 @@ const clientDir = path.resolve(here, '../test-client');
 
 const port = Number(process.env.PORT ?? 8080);
 const pagePort = Number(process.env.PAGE_PORT ?? 8081);
-const mediaPath = path.resolve(root, process.env.MEDIA ?? 'media/test.mp4');
+const mediaPath = path.resolve(root, process.env.MEDIA ?? 'media/test3.mp4');
+
+// Listen address: --host (all interfaces), --host=<address>, or the HOST env.
+let host = process.env.HOST ?? '127.0.0.1';
+{
+  const args = process.argv.slice(2);
+  const i = args.indexOf('--host');
+  const eq = args.find((a) => a.startsWith('--host='));
+  if (eq) host = eq.slice('--host='.length) || '0.0.0.0';
+  else if (i !== -1) {
+    const next = args[i + 1];
+    host = next && !next.startsWith('-') ? next : '0.0.0.0';
+  }
+}
+const exposed = host === '0.0.0.0' || host === '::';
+const useHttps = process.argv.includes('--https');
 
 // Create a test video when there is none, so the example works on a fresh clone.
 if (!existsSync(mediaPath)) {
@@ -53,14 +84,16 @@ if (!existsSync(mediaPath)) {
 }
 
 // ---- Yume-Stream media server ----
-const yume = await createYumeServer({ port, host: '127.0.0.1' });
+const yume = await createYumeServer({ port, host });
 const source = await yume.addSource('main', mediaPath, { label: 'Test video' });
 await yume.createStream({
   id: 'demo',
   sourceId: 'main',
   title: 'Yume-Stream demo',
   // Small quality ladder so quality switching and ABR can be tried with the test video.
+  // The 1080p step is upscaled from the test source and uses a high bitrate.
   renditions: [
+    { width: 1920, height: 1080, videoBitrate: '6000k' },
     { height: 360, videoBitrate: '900k' },
     { height: 240, videoBitrate: '450k' },
     { height: 180, videoBitrate: '250k' },
@@ -74,8 +107,46 @@ if (demo) {
     .join(', ');
   console.log(`Renditions:         ${ladder}`);
 }
-console.log(`Yume-Stream server: ws://127.0.0.1:${yume.port}/ws  (stream id: "demo")`);
-console.log(`Stream list:        http://127.0.0.1:${yume.port}/streams`);
+const shownHost = exposed ? '<this-machine-ip>' : host;
+const lanAddresses = Object.values(networkInterfaces())
+  .flat()
+  .filter((a) => a && a.family === 'IPv4' && !a.internal)
+  .map((a) => a.address);
+const httpProto = useHttps ? 'https' : 'http';
+console.log(`Yume-Stream server: ws://${shownHost}:${yume.port}/ws  (stream id: "demo")`);
+console.log(`Stream list:        http://${shownHost}:${yume.port}/streams`);
+if (exposed) {
+  for (const address of lanAddresses) {
+    if (useHttps) {
+      console.log(`LAN: page https://${address}:${pagePort}  ·  ws wss://${address}:${pagePort}/ws (same port as page)`);
+    } else {
+      console.log(`LAN: page http://${address}:${pagePort}  ·  ws ws://${address}:${yume.port}/ws`);
+    }
+  }
+}
+
+// Self-signed certificate for HTTPS (WebCodecs needs a secure context).
+function makeCertificate() {
+  const dir = path.join(root, 'media');
+  mkdirSync(dir, { recursive: true });
+  const keyPath = path.join(dir, 'test-server-key.pem');
+  const certPath = path.join(dir, 'test-server-cert.pem');
+  const san = ['DNS:localhost', 'IP:127.0.0.1', ...lanAddresses.map((a) => `IP:${a}`)].join(',');
+  const result = spawnSync(
+    'openssl',
+    [
+      'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '30',
+      '-keyout', keyPath, '-out', certPath,
+      '-subj', '/CN=yume-stream-test', '-addext', `subjectAltName=${san}`,
+    ],
+    { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' },
+  );
+  if (result.status !== 0) {
+    console.error('openssl is required for --https. Error:', result.stderr ?? result.error);
+    process.exit(1);
+  }
+  return { key: readFileSync(keyPath), cert: readFileSync(certPath) };
+}
 
 // ---- Static server for the test page ----
 const MIME = {
@@ -89,7 +160,7 @@ const MIME = {
   '.svg': 'image/svg+xml',
 };
 
-const pageServer = createServer((req, res) => {
+const pageHandler = (req, res) => {
   const urlPath = new URL(req.url ?? '/', 'http://localhost').pathname;
   const relative = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
   const filePath = path.resolve(clientDir, relative);
@@ -108,10 +179,40 @@ const pageServer = createServer((req, res) => {
     'cache-control': 'no-store',
   });
   createReadStream(filePath).pipe(res);
-});
+};
 
-pageServer.listen(pagePort, '127.0.0.1', () => {
-  console.log(`Test page:          http://localhost:${pagePort}`);
+const pageServer = useHttps ? createHttpsServer(makeCertificate(), pageHandler) : createServer(pageHandler);
+
+// With --https the page and the WebSocket share one origin and port.
+// Forward /ws upgrades on the page server to the Yume-Stream media server.
+if (useHttps) {
+  pageServer.on('upgrade', (req, socket, head) => {
+    const urlPath = new URL(req.url ?? '/', 'https://localhost').pathname;
+    if (urlPath !== '/ws') {
+      socket.destroy();
+      return;
+    }
+    const upstream = connectTcp(yume.port, exposed ? '127.0.0.1' : host, () => {
+      let raw = `${req.method} ${req.url} HTTP/1.1\r\n`;
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+      }
+      raw += '\r\n';
+      upstream.write(raw);
+      if (head.length > 0) upstream.write(head);
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    upstream.on('error', () => socket.destroy());
+    socket.on('error', () => upstream.destroy());
+  });
+}
+
+pageServer.listen(pagePort, host, () => {
+  console.log(`Test page:          ${httpProto}://${exposed ? 'localhost' : host}:${pagePort}`);
+  if (useHttps) {
+    console.log('HTTPS uses a self-signed certificate: accept the browser warning once.');
+  }
 });
 
 const shutdown = () => {

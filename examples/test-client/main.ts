@@ -17,7 +17,9 @@ const videoCheckbox = document.querySelector<HTMLInputElement>('#video-enabled')
 const statusLabel = document.querySelector<HTMLParagraphElement>('#status')!;
 const logBox = document.querySelector<HTMLPreElement>('#log')!;
 
-const WS_URL = `ws://${location.hostname}:8080/ws`;
+// Under HTTPS the test server proxies /ws on the page's own origin.
+const WS_URL =
+  location.protocol === 'https:' ? `wss://${location.host}/ws` : `ws://${location.hostname}:8080/ws`;
 
 function log(message: string): void {
   const now = new Date().toLocaleTimeString();
@@ -80,6 +82,9 @@ player.on('ended', () => log('stream ended'));
 
 player.on('error', (error) => {
   log(`ERROR: ${error.message}`);
+  if (!window.isSecureContext) {
+    log(`Insecure context (${location.protocol}//${location.host}). Open https://${location.hostname}:${location.port || 8081}/ and accept the certificate warning.`);
+  }
   updateStatus();
 });
 
@@ -142,6 +147,14 @@ window.addEventListener('beforeunload', () => player.destroy());
 
 updateStatus();
 requestAnimationFrame(updateTimeDisplay);
+
+log(
+  `page ${location.protocol}//${location.host} · secure=${window.isSecureContext} · ` +
+    `VideoDecoder=${'VideoDecoder' in window} · WebGPU=${'gpu' in navigator}`,
+);
+if (!window.isSecureContext) {
+  statusLabel.textContent = `https://${location.hostname}:${location.port || 8081}/ adresini açın (güvenli bağlam gerekli).`;
+}
 
 player
   .connect()

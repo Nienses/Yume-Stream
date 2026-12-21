@@ -95,6 +95,11 @@ interface BufferedFrame {
   durUs: number;
 }
 
+type AudioItem =
+  | { kind: 'config'; description: Uint8Array }
+  | { kind: 'packet'; data: Uint8Array; timestampUs: number; durationUs: number }
+  | { kind: 'end' };
+
 export class YumeStream {
   private readonly options: YumeStreamOptions;
   private readonly output = new AudioOutput();
@@ -114,6 +119,14 @@ export class YumeStream {
   private audioDecoder: AudioDecoder | null = null;
   private videoConfigured = false;
   private audioConfigured = false;
+  /**
+   * Audio configs, packets and the end marker are handled in arrival order.
+   * A new audio segment config flushes and reconfigures the decoder, so the
+   * packets that arrive during the flush wait in this queue.
+   */
+  private audioQueue: AudioItem[] = [];
+  private audioProcessing = false;
+  private audioWorkerToken = 0;
   private frames: BufferedFrame[] = [];
   private renderedFrame: BufferedFrame | null = null;
 
@@ -421,7 +434,7 @@ export class YumeStream {
       case 'end':
         if (message.epoch === this.currentEpoch) {
           this.endedReceived = true;
-          this.markAudioEnd();
+          this.enqueueAudio({ kind: 'end' });
         }
         break;
       case 'error': {
@@ -481,8 +494,16 @@ export class YumeStream {
       else this.decodeVideo(payload, header, isKeyframe);
     } else if (header.track === PacketTrack.Audio) {
       this.abr.noteMedia(header.timestampUs + header.durationUs);
-      if (isConfig) this.configureAudio(payload);
-      else this.decodeAudio(payload, header);
+      if (isConfig) {
+        this.enqueueAudio({ kind: 'config', description: new Uint8Array(payload) });
+      } else {
+        this.enqueueAudio({
+          kind: 'packet',
+          data: new Uint8Array(payload),
+          timestampUs: header.timestampUs,
+          durationUs: header.durationUs,
+        });
+      }
     }
   }
 
@@ -539,7 +560,39 @@ export class YumeStream {
     }
   }
 
-  private configureAudio(opusHead: Uint8Array): void {
+  /** Add one audio item and drain the queue in order. */
+  private enqueueAudio(item: AudioItem): void {
+    this.audioQueue.push(item);
+    void this.drainAudio();
+  }
+
+  /**
+   * Process audio items in arrival order. Packets decode at once; a config
+   * flushes the decoder first, then resets and configures it for the new
+   * segment. Items that arrive during that wait stay in the queue.
+   */
+  private async drainAudio(): Promise<void> {
+    if (this.audioProcessing) return;
+    this.audioProcessing = true;
+    const token = this.audioWorkerToken;
+    try {
+      while (this.audioQueue.length > 0) {
+        if (this.destroyed || this.audioWorkerToken !== token) return;
+        const item = this.audioQueue.shift()!;
+        if (item.kind === 'config') {
+          await this.configureAudio(item.description, token);
+        } else if (item.kind === 'packet') {
+          this.decodeAudio(item.data, item.timestampUs, item.durationUs);
+        } else {
+          await this.markAudioEnd(token);
+        }
+      }
+    } finally {
+      if (this.audioWorkerToken === token) this.audioProcessing = false;
+    }
+  }
+
+  private async configureAudio(opusHead: Uint8Array, token: number): Promise<void> {
     if (!this.info) return;
     if (!this.audioDecoder) {
       this.audioDecoder = new AudioDecoder({
@@ -547,9 +600,22 @@ export class YumeStream {
         error: (err) => this.emit('error', err),
       });
     }
+    const decoder = this.audioDecoder;
+    // Each audio segment is encoded on its own. Flush the previous segment's
+    // packets, then reset and configure so the new segment starts clean (its
+    // pre-skip is skipped and no state leaks from the old segment).
+    if (decoder.state === 'configured') {
+      try {
+        await decoder.flush();
+      } catch {
+        // reset() or close() cancelled the flush (seek, epoch change, destroy).
+        return;
+      }
+      if (this.destroyed || this.audioWorkerToken !== token) return;
+    }
     try {
-      if (this.audioDecoder.state === 'configured') this.audioDecoder.reset();
-      this.audioDecoder.configure({
+      if (decoder.state === 'configured') decoder.reset();
+      decoder.configure({
         codec: 'opus',
         sampleRate: 48000,
         numberOfChannels: this.info.attributes.audio?.channels ?? 2,
@@ -577,15 +643,15 @@ export class YumeStream {
     }
   }
 
-  private decodeAudio(data: Uint8Array, header: PacketHeader): void {
+  private decodeAudio(data: Uint8Array, timestampUs: number, durationUs: number): void {
     if (!this.audioDecoder || !this.audioConfigured) return;
     try {
       this.audioDecoder.decode(
         new EncodedAudioChunk({
           type: 'key',
-          timestamp: header.timestampUs,
-          duration: header.durationUs,
-          data: new Uint8Array(data),
+          timestamp: timestampUs,
+          duration: durationUs,
+          data,
         }),
       );
     } catch (err) {
@@ -631,6 +697,9 @@ export class YumeStream {
     this.mediaGeneration++;
     if (this.videoDecoder && this.videoDecoder.state === 'configured') this.videoDecoder.reset();
     this.videoConfigured = false;
+    this.audioWorkerToken++;
+    this.audioQueue = [];
+    this.audioProcessing = false;
     if (this.audioDecoder && this.audioDecoder.state === 'configured') this.audioDecoder.reset();
     this.audioConfigured = false;
     for (const buffered of this.frames) buffered.frame.close();
@@ -737,21 +806,19 @@ export class YumeStream {
   }
 
   /** Wait for the audio decoder to drain, then let the stretcher flush its tail. */
-  private markAudioEnd(): void {
+  private async markAudioEnd(token: number): Promise<void> {
     const decoder = this.audioDecoder;
     if (!decoder || decoder.state !== 'configured' || !this.audioConfigured) {
-      this.output.markEndOfStream();
+      if (!this.destroyed && this.audioWorkerToken === token) this.output.markEndOfStream();
       return;
     }
-    const generation = this.mediaGeneration;
-    void decoder
-      .flush()
-      .then(() => {
-        if (!this.destroyed && this.mediaGeneration === generation) this.output.markEndOfStream();
-      })
-      .catch(() => {
-        // A reset or seek cancelled the flush; the next epoch sends its own end.
-      });
+    try {
+      await decoder.flush();
+    } catch {
+      // A reset or seek cancelled the flush; the next epoch sends its own end.
+      return;
+    }
+    if (!this.destroyed && this.audioWorkerToken === token) this.output.markEndOfStream();
   }
 
   private trimExpiredFrames(posUs: number): void {
