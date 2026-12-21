@@ -39,9 +39,32 @@ export interface QualityEvent {
 
 /** How often ABR checks the media lead, in milliseconds. */
 const ABR_CHECK_INTERVAL_MS = 500;
+/** How often the playhead is sent to the server, in milliseconds. */
+const PROGRESS_INTERVAL_MS = 500;
+/** How often the playback service runs from the ticker worker, in milliseconds. */
+const TICK_INTERVAL_MS = 50;
 /** Playback rate limits. */
 const MIN_RATE = 0.25;
 const MAX_RATE = 4;
+/**
+ * Tiny worker used as a timer. Main-thread timers are throttled in hidden
+ * tabs (to 1 s, then 1 min), and requestAnimationFrame stops completely.
+ * Worker timers keep running, so audio scheduling and progress messages
+ * continue when the tab is in the background.
+ */
+const TICK_WORKER_SOURCE = `
+let timer = null;
+self.onmessage = (event) => {
+  const data = event.data;
+  if (data && data.type === 'start') {
+    if (timer !== null) clearInterval(timer);
+    timer = setInterval(() => self.postMessage('tick'), data.interval);
+  } else if (data === 'stop') {
+    if (timer !== null) clearInterval(timer);
+    timer = null;
+  }
+};
+`;
 
 export interface YumeStreamOptions {
   /** WebSocket URL of the server, e.g. "ws://localhost:8080/ws". */
@@ -98,6 +121,11 @@ export class YumeStream {
   private destroyed = false;
   private connectResolve: (() => void) | null = null;
   private connectReject: ((err: Error) => void) | null = null;
+  private tickWorker: Worker | null = null;
+  private tickWorkerUrl: string | null = null;
+  private fallbackTimer: ReturnType<typeof setInterval> | null = null;
+  /** Bumped on every media reset; stale decoder flush callbacks compare against it. */
+  private mediaGeneration = 0;
 
   // Quality / ABR
   private qualityMode: 'auto' | 'manual' = 'auto';
@@ -153,7 +181,9 @@ export class YumeStream {
       ...(this.options.startTime !== undefined ? { startTime: this.options.startTime } : {}),
     };
     transport.send(hello);
-    this.rafId = requestAnimationFrame(this.tick);
+    this.rafId = requestAnimationFrame(this.frameLoop);
+    this.startTicker();
+    document.addEventListener('visibilitychange', this.handleVisibility);
 
     await welcomed;
   }
@@ -191,7 +221,7 @@ export class YumeStream {
 
   /**
    * Change the playback speed (0.25 to 4). Video and audio follow the new
-   * rate; the pitch of the audio follows the rate too in this version.
+   * rate. The audio pitch stays the same (WSOLA time stretch).
    */
   setPlaybackRate(rate: number): void {
     if (!Number.isFinite(rate)) return;
@@ -304,6 +334,8 @@ export class YumeStream {
     if (this.destroyed) return;
     this.destroyed = true;
     cancelAnimationFrame(this.rafId);
+    this.stopTicker();
+    document.removeEventListener('visibilitychange', this.handleVisibility);
     this.transport?.close();
     this.transport = null;
     this.resetMedia();
@@ -387,7 +419,10 @@ export class YumeStream {
         this.onInfo(message.info);
         break;
       case 'end':
-        if (message.epoch === this.currentEpoch) this.endedReceived = true;
+        if (message.epoch === this.currentEpoch) {
+          this.endedReceived = true;
+          this.markAudioEnd();
+        }
         break;
       case 'error': {
         const error = new Error(`${message.code}: ${message.message}`);
@@ -593,6 +628,7 @@ export class YumeStream {
   }
 
   private resetMedia(): void {
+    this.mediaGeneration++;
     if (this.videoDecoder && this.videoDecoder.state === 'configured') this.videoDecoder.reset();
     this.videoConfigured = false;
     if (this.audioDecoder && this.audioDecoder.state === 'configured') this.audioDecoder.reset();
@@ -609,18 +645,79 @@ export class YumeStream {
     this.endedEmitted = false;
   }
 
-  // ---- Render loop ----
+  // ---- Playback loops ----
 
-  private readonly tick = (): void => {
+  /**
+   * Timer worker that keeps audio scheduling, progress and state checks
+   * running while the tab is hidden (requestAnimationFrame is paused there).
+   */
+  private startTicker(): void {
+    const startFallback = (): void => {
+      if (this.fallbackTimer === null && !this.destroyed) {
+        this.fallbackTimer = setInterval(() => this.servicePlayback(), TICK_INTERVAL_MS);
+      }
+    };
+    try {
+      const url = URL.createObjectURL(new Blob([TICK_WORKER_SOURCE], { type: 'text/javascript' }));
+      this.tickWorkerUrl = url;
+      const worker = new Worker(url);
+      this.tickWorker = worker;
+      worker.onmessage = () => {
+        if (!this.destroyed) this.servicePlayback();
+      };
+      worker.onerror = () => {
+        worker.terminate();
+        if (this.tickWorker === worker) this.tickWorker = null;
+        startFallback();
+      };
+      worker.postMessage({ type: 'start', interval: TICK_INTERVAL_MS });
+    } catch {
+      startFallback();
+    }
+  }
+
+  private stopTicker(): void {
+    if (this.tickWorker) {
+      this.tickWorker.terminate();
+      this.tickWorker = null;
+    }
+    if (this.tickWorkerUrl) {
+      URL.revokeObjectURL(this.tickWorkerUrl);
+      this.tickWorkerUrl = null;
+    }
+    if (this.fallbackTimer !== null) {
+      clearInterval(this.fallbackTimer);
+      this.fallbackTimer = null;
+    }
+  }
+
+  private readonly handleVisibility = (): void => {
     if (this.destroyed) return;
-    this.rafId = requestAnimationFrame(this.tick);
+    this.output.ensureRunning();
+    if (!document.hidden) this.servicePlayback();
+  };
 
+  private readonly frameLoop = (): void => {
+    if (this.destroyed) return;
+    this.rafId = requestAnimationFrame(this.frameLoop);
+    this.servicePlayback();
+    if (!document.hidden) this.renderAt(this.positionUs);
+  };
+
+  /**
+   * Audio scheduling, progress reporting, ABR and end detection. Driven by
+   * both the ticker worker and requestAnimationFrame; the calls are safe to
+   * repeat because scheduling and progress are guarded by time checks.
+   */
+  private servicePlayback(): void {
+    if (this.destroyed) return;
     const nowMs = performance.now();
     const posUs = this.positionUs;
+    this.output.ensureRunning();
     this.output.schedule();
-    this.renderAt(posUs);
+    if (document.hidden) this.trimExpiredFrames(posUs);
     this.updateAbr(nowMs);
-    if (this.playbackState === 'playing' && nowMs - this.lastProgressSentMs >= 500) {
+    if (this.playbackState === 'playing' && nowMs - this.lastProgressSentMs >= PROGRESS_INTERVAL_MS) {
       this.sendProgress();
     }
 
@@ -637,13 +734,35 @@ export class YumeStream {
       this.sendProgress();
       this.emit('ended', undefined);
     }
-  };
+  }
 
-  private renderAt(posUs: number): void {
-    // Frames that ended before the current position were skipped (or are late).
+  /** Wait for the audio decoder to drain, then let the stretcher flush its tail. */
+  private markAudioEnd(): void {
+    const decoder = this.audioDecoder;
+    if (!decoder || decoder.state !== 'configured' || !this.audioConfigured) {
+      this.output.markEndOfStream();
+      return;
+    }
+    const generation = this.mediaGeneration;
+    void decoder
+      .flush()
+      .then(() => {
+        if (!this.destroyed && this.mediaGeneration === generation) this.output.markEndOfStream();
+      })
+      .catch(() => {
+        // A reset or seek cancelled the flush; the next epoch sends its own end.
+      });
+  }
+
+  private trimExpiredFrames(posUs: number): void {
     while (this.frames.length > 0 && this.frames[0]!.tsUs + this.frames[0]!.durUs <= posUs) {
       this.frames.shift()!.frame.close();
     }
+  }
+
+  private renderAt(posUs: number): void {
+    // Frames that ended before the current position were skipped (or are late).
+    this.trimExpiredFrames(posUs);
 
     let chosenIndex = -1;
     for (let i = 0; i < this.frames.length; i++) {

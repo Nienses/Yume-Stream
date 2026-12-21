@@ -21,8 +21,10 @@ while playback continues. A viewer does not need a reload or a restart.
   at the new position.
 - The browser client connects, decodes with WebCodecs and renders on the
   canvas with WebGPU when available (WebGL2 fallback). It supports play,
-  pause, seek, volume, playback rate, video on/off, manual quality selection
-  and ABR (automatic quality from the buffered media lead).
+  pause, seek, volume, pitch-preserving playback rate, video on/off, manual
+  quality selection and ABR (automatic quality from the buffered media lead).
+  A small Worker timer keeps audio scheduling and progress reporting running
+  when the tab is hidden in the background.
 - `examples/` holds a small test server (with a 3-step ladder) and test page.
 
 The other features (interrupts, subtitles, post-processing, screenshot) are
@@ -151,8 +153,15 @@ old epoch and continues with the new plan at once.
   probes one step up after 6 s with a lead of 3 s or more. The probe hold
   time doubles after each step down (up to 30 s).
 - **Playback rate:** `setPlaybackRate(0.25 .. 4)`. Video and audio follow the
-  rate; in this version the audio pitch follows the rate too (like tape
-  speed), pitch-preserving time stretch is not implemented.
+  rate. The audio pitch stays the same: rates other than 1x go through a
+  built-in WSOLA time stretcher (`stretch.ts`), while 1x plays the decoded
+  chunks directly. The stretcher works on 20 ms output blocks with a 60 ms
+  window and aligns each block to the previous waveform by correlation.
+- **Background tabs:** `requestAnimationFrame` stops and main-thread timers
+  are throttled when a tab is hidden. Audio scheduling, progress messages,
+  ABR and end detection run from a tiny Worker timer (20 ticks per second),
+  so audio keeps playing in the background; video rendering resumes when the
+  tab is visible again.
 - **Video on/off:** `setVideoEnabled(false)` ignores video packets and frees
   decoded frames; audio keeps playing. Turning video on again asks the server
   to restart video from the current position, so decoding starts from a
@@ -197,6 +206,7 @@ yume-stream/
 │           ├── abr.ts           ABR controller (media lead water marks)
 │           ├── transport.ts     WebSocket transport
 │           ├── audio.ts         audio output, playback clock and rate
+│           ├── stretch.ts       WSOLA pitch-preserving time stretcher
 │           └── renderer.ts      WebGPU renderer, WebGL2 fallback
 └── examples/
     ├── test-server/server.mjs   test media server + static page server

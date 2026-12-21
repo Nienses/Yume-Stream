@@ -5,7 +5,16 @@
  * an anchor says: "at AudioContext time ctxTime, media time is mediaUs".
  * Decoded Opus packets are scheduled as AudioBufferSourceNodes against it.
  * A player without audio still uses the AudioContext clock to advance video.
+ *
+ * Playback rate:
+ * - At 1x, raw chunks are scheduled directly (no processing).
+ * - At other rates, the chunks are stretched with WSOLA (`stretch.ts`):
+ *   the output plays at normal speed, so the pitch stays the same while the
+ *   media time advances `rate` times faster/slower. Stretched 20 ms blocks
+ *   are scheduled against the same anchor.
  */
+
+import { WsolaStretcher } from './stretch.js';
 
 const START_LEAD_S = 0.06;
 /** Lead added when the playback rate changes while playing. */
@@ -13,6 +22,9 @@ const RESTART_LEAD_S = 0.02;
 /** How far ahead of the clock decoded chunks are scheduled, in AudioContext seconds. */
 const AUDIO_LOOKAHEAD_S = 0.25;
 const DROP_MARGIN_US = 10_000;
+/** Past raw chunks are kept this long so a rate change can re-stretch from them. */
+const STRETCH_KEEP_US = 500_000;
+const GAP_LIMIT_US = 2_000_000;
 
 interface AudioChunk {
   tsUs: number;
@@ -23,6 +35,8 @@ interface AudioChunk {
   buffer: AudioBuffer | null;
   scheduled: boolean;
   source: AudioBufferSourceNode | null;
+  /** True when the chunk (or its part after the anchor) is in the stretcher. */
+  stretchFed: boolean;
 }
 
 export interface ClockAnchor {
@@ -39,36 +53,50 @@ export class AudioOutput {
   private anchor: ClockAnchor | null = null;
   private volume = 1;
   private rate = 1;
+  private channels = 0;
+  private sampleRate = 48000;
+
+  // Pitch-preserving stretch state (rate != 1 while playing).
+  private stretcher: WsolaStretcher | null = null;
+  private stretchFeedUntilUs = 0;
+  private stretchBlocksPlayed = 0;
+  private readonly stretchSources = new Set<AudioBufferSourceNode>();
+  /** True after the decoder flushed at the end of the stream (for the final stretch tail). */
+  private endOfStream = false;
 
   /** Prepare the audio context. Must be called from a user gesture (play button). */
   async start(mediaUs: number): Promise<void> {
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') await ctx.resume();
     this.anchor = { mediaUs, ctxTime: ctx.currentTime + START_LEAD_S, rate: this.rate };
+    this.prepareForAnchor();
   }
 
   /** Stop scheduled sources but keep the chunk queue for the next start(). */
   pause(): void {
     this.stopSources();
     this.anchor = null;
+    this.stretcher = null;
+    this.stretchBlocksPlayed = 0;
   }
 
   /**
-   * Change the playback rate. While playing, the clock is re-anchored at the
-   * current media time and scheduled chunks are scheduled again at the new
-   * rate. Note: like tape speed, the pitch follows the rate in this version.
+   * Change the playback rate. The pitch is preserved: chunks are time-stretched
+   * with WSOLA for rates other than 1. While playing, the clock is re-anchored
+   * at the current media time.
    */
   setRate(rate: number): void {
     const clamped = Math.min(4, Math.max(0.25, rate));
     if (clamped === this.rate) return;
     const ctx = this.ctx;
     const anchor = this.anchor;
+    this.rate = clamped;
     if (ctx && anchor) {
       const mediaUs = this.clockUs() ?? anchor.mediaUs;
       this.stopSources();
       this.anchor = { mediaUs, ctxTime: ctx.currentTime + RESTART_LEAD_S, rate: clamped };
+      this.prepareForAnchor();
     }
-    this.rate = clamped;
   }
 
   /** Current playback rate. */
@@ -81,16 +109,36 @@ export class AudioOutput {
     this.stopSources();
     this.chunks = [];
     this.anchor = null;
+    this.stretcher = null;
+    this.stretchBlocksPlayed = 0;
+    this.endOfStream = false;
   }
 
   close(): void {
     this.stopSources();
     this.chunks = [];
     this.anchor = null;
+    this.stretcher = null;
+    this.endOfStream = false;
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;
       this.gain = null;
+    }
+  }
+
+  /** Tell the output that no more audio chunks will arrive in this epoch. */
+  markEndOfStream(): void {
+    this.endOfStream = true;
+  }
+
+  /** Resume the audio context if the browser suspended it (e.g. after a tab switch). */
+  ensureRunning(): void {
+    const ctx = this.ctx;
+    if (ctx && this.anchor && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {
+        // Resume needs a user gesture in some browsers; the next play() handles it.
+      });
     }
   }
 
@@ -125,34 +173,46 @@ export class AudioOutput {
       planes.push(plane);
     }
     data.close();
-    this.chunks.push({ tsUs, durUs, sampleRate, frames, planes, buffer: null, scheduled: false, source: null });
+    if (this.channels !== channels || this.sampleRate !== sampleRate) {
+      this.channels = channels;
+      this.sampleRate = sampleRate;
+    }
+    this.chunks.push({
+      tsUs,
+      durUs,
+      sampleRate,
+      frames,
+      planes,
+      buffer: null,
+      scheduled: false,
+      source: null,
+      stretchFed: false,
+    });
   }
 
-  /** Schedule queued chunks that fall into the lookahead window. Call it often (e.g. each frame). */
+  /** Schedule queued audio that falls into the lookahead window. Call it often. */
   schedule(): void {
     const ctx = this.ctx;
     const anchor = this.anchor;
     const gain = this.gain;
     if (!ctx || !anchor || !gain) return;
 
+    if (anchor.rate === 1) this.scheduleDirect(ctx, gain, anchor);
+    else this.scheduleStretch(ctx, gain, anchor);
+  }
+
+  // ---- Direct playback (rate 1) ----
+
+  private scheduleDirect(ctx: AudioContext, gain: GainNode, anchor: ClockAnchor): void {
     const nowS = ctx.currentTime;
-    const rate = anchor.rate;
-    const posUs = anchor.mediaUs + Math.max(0, nowS - anchor.ctxTime) * rate * 1_000_000;
+    const posUs = anchor.mediaUs + Math.max(0, nowS - anchor.ctxTime) * 1_000_000;
     const dropBeforeUs = Math.max(posUs, anchor.mediaUs) - DROP_MARGIN_US;
 
     // Drop chunks that are fully in the past.
     for (let i = this.chunks.length - 1; i >= 0; i--) {
       const chunk = this.chunks[i]!;
       if (chunk.tsUs + chunk.durUs <= dropBeforeUs) {
-        if (chunk.source) {
-          chunk.source.onended = null;
-          try {
-            chunk.source.stop();
-          } catch {
-            // already stopped
-          }
-          chunk.source = null;
-        }
+        this.stopChunkSource(chunk);
         this.chunks.splice(i, 1);
       }
     }
@@ -160,12 +220,11 @@ export class AudioOutput {
     const earliestS = Math.max(nowS, anchor.ctxTime);
     for (const chunk of this.chunks) {
       if (chunk.scheduled) continue;
-      // When the chunk starts on the AudioContext clock at the current rate.
-      const startCtx = anchor.ctxTime + (chunk.tsUs - anchor.mediaUs) / 1_000_000 / rate;
+      const startCtx = anchor.ctxTime + (chunk.tsUs - anchor.mediaUs) / 1_000_000;
       if (startCtx > nowS + AUDIO_LOOKAHEAD_S) break; // queue is in time order
       const when = Math.max(startCtx, earliestS);
-      // Media seconds skipped when the start is late (rate converts ctx time to media time).
-      const offset = (when - startCtx) * rate;
+      // Media seconds skipped when the start is late.
+      const offset = when - startCtx;
       if (offset >= chunk.durUs / 1_000_000) continue; // fully late; will be dropped
 
       if (!chunk.buffer) {
@@ -178,7 +237,6 @@ export class AudioOutput {
 
       const source = ctx.createBufferSource();
       source.buffer = chunk.buffer;
-      source.playbackRate.value = rate;
       source.connect(gain);
       chunk.source = source;
       chunk.scheduled = true;
@@ -194,6 +252,129 @@ export class AudioOutput {
     }
   }
 
+  // ---- Stretched playback (rate != 1) ----
+
+  private scheduleStretch(ctx: AudioContext, gain: GainNode, anchor: ClockAnchor): void {
+    let stretcher = this.stretcher;
+    if (!stretcher) {
+      if (this.channels <= 0) return; // no audio decoded yet
+      stretcher = new WsolaStretcher(this.sampleRate, this.channels, anchor.rate);
+      this.stretcher = stretcher;
+      this.stretchFeedUntilUs = anchor.mediaUs;
+      this.stretchBlocksPlayed = 0;
+    }
+
+    this.feedStretcher(stretcher);
+    if (this.endOfStream && !stretcher.isFinished) stretcher.markEnd();
+    this.pruneStretchChunks(ctx, anchor);
+
+    const sr = stretcher.sampleRate;
+    const hop = stretcher.hop;
+    const blockDurS = hop / sr;
+    const nowS = ctx.currentTime;
+    const anchorCtx = anchor.ctxTime;
+
+    for (;;) {
+      const blockStartS = anchorCtx + (this.stretchBlocksPlayed * hop) / sr;
+      if (blockStartS > nowS + AUDIO_LOOKAHEAD_S) break;
+      const block = stretcher.nextBlock();
+      if (!block) break;
+      this.stretchBlocksPlayed++;
+      const endS = blockStartS + blockDurS;
+      if (endS <= nowS) continue; // fully late: drop to stay on the clock
+
+      const buffer = ctx.createBuffer(block.length, hop, sr);
+      for (let ch = 0; ch < block.length; ch++) {
+        buffer.copyToChannel(block[ch]!, ch);
+      }
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(gain);
+      const when = Math.max(blockStartS, nowS);
+      const offset = Math.min(1, Math.max(0, (when - blockStartS) / blockDurS));
+      this.stretchSources.add(source);
+      source.onended = () => {
+        this.stretchSources.delete(source);
+      };
+      source.start(when, offset);
+    }
+  }
+
+  /** Copy newly decoded chunks into the stretcher input, aligned to the anchor. */
+  private feedStretcher(stretcher: WsolaStretcher): void {
+    for (const chunk of this.chunks) {
+      if (chunk.stretchFed) continue;
+      const sr = chunk.sampleRate;
+      const startUs = chunk.tsUs;
+      const endUs = startUs + Math.round((chunk.frames * 1_000_000) / sr);
+      if (endUs <= this.stretchFeedUntilUs) {
+        chunk.stretchFed = true;
+        continue;
+      }
+      const diffUs = startUs - this.stretchFeedUntilUs;
+      if (diffUs > 500) {
+        const limit = Math.min(diffUs, GAP_LIMIT_US);
+        const gapFrames = Math.min(sr * 2, Math.max(0, Math.round((limit * sr) / 1_000_000)));
+        if (gapFrames > 0) stretcher.appendSilence(gapFrames);
+        this.stretchFeedUntilUs = startUs;
+      }
+      let skip = 0;
+      if (startUs < this.stretchFeedUntilUs) {
+        skip = Math.round(((this.stretchFeedUntilUs - startUs) * sr) / 1_000_000);
+        skip = Math.min(chunk.frames, Math.max(0, skip));
+      }
+      if (skip < chunk.frames) {
+        const planes =
+          skip === 0 ? chunk.planes : chunk.planes.map((plane) => plane.subarray(skip));
+        stretcher.append(planes, chunk.frames - skip);
+      }
+      this.stretchFeedUntilUs = endUs;
+      chunk.stretchFed = true;
+    }
+  }
+
+  /** Drop raw chunks far behind the playhead (kept short for rate changes). */
+  private pruneStretchChunks(ctx: AudioContext, anchor: ClockAnchor): void {
+    const posUs =
+      anchor.mediaUs + Math.max(0, ctx.currentTime - anchor.ctxTime) * anchor.rate * 1_000_000;
+    const keepFromUs = posUs - STRETCH_KEEP_US;
+    let remove = 0;
+    while (remove < this.chunks.length) {
+      const chunk = this.chunks[remove]!;
+      const endUs = chunk.tsUs + Math.round((chunk.frames * 1_000_000) / chunk.sampleRate);
+      if (endUs <= keepFromUs) remove++;
+      else break;
+    }
+    if (remove > 0) this.chunks.splice(0, remove);
+  }
+
+  // ---- Shared helpers ----
+
+  /**
+   * Reset playback state for a new anchor (start, resume or rate change):
+   * drop chunks before the anchor, clear scheduled flags and prepare either
+   * direct or stretched playback.
+   */
+  private prepareForAnchor(): void {
+    this.stretcher = null;
+    this.stretchBlocksPlayed = 0;
+    this.stretchSources.clear();
+    const anchor = this.anchor;
+    if (!anchor) return;
+    const anchorUs = anchor.mediaUs;
+    const remaining: AudioChunk[] = [];
+    for (const chunk of this.chunks) {
+      const endUs = chunk.tsUs + Math.round((chunk.frames * 1_000_000) / chunk.sampleRate);
+      if (endUs <= anchorUs) continue;
+      chunk.scheduled = false;
+      chunk.source = null;
+      chunk.stretchFed = false;
+      remaining.push(chunk);
+    }
+    this.chunks = remaining;
+    this.stretchFeedUntilUs = anchorUs;
+  }
+
   private ensureContext(): AudioContext {
     if (!this.ctx) {
       this.ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
@@ -204,18 +385,29 @@ export class AudioOutput {
     return this.ctx;
   }
 
-  private stopSources(): void {
-    for (const chunk of this.chunks) {
-      if (chunk.source) {
-        chunk.source.onended = null;
-        try {
-          chunk.source.stop();
-        } catch {
-          // already stopped
-        }
-        chunk.source = null;
+  private stopChunkSource(chunk: AudioChunk): void {
+    if (chunk.source) {
+      chunk.source.onended = null;
+      try {
+        chunk.source.stop();
+      } catch {
+        // already stopped
       }
-      chunk.scheduled = false;
+      chunk.source = null;
     }
+    chunk.scheduled = false;
+  }
+
+  private stopSources(): void {
+    for (const chunk of this.chunks) this.stopChunkSource(chunk);
+    for (const source of this.stretchSources) {
+      source.onended = null;
+      try {
+        source.stop();
+      } catch {
+        // already stopped
+      }
+    }
+    this.stretchSources.clear();
   }
 }
