@@ -26,7 +26,7 @@ Yume-Stream builds the stream live from a timeline plan:
 - **Two scopes.** A rule on the stream applies to every viewer. A session
   instruction changes only one viewer.
 - **Media control in the player API.** Quality with ABR, pitch-preserving
-  playback rate, filters, subtitles and screenshot are built in.
+  playback rate, filters, subtitles and screenshot are part of the API plan.
 - **No MSE or fMP4.** The server sends packets over WebSocket and the client
   decodes them with WebCodecs (H.264 + Opus). Each viewer has their own
   position; sessions share one encode cache per stream.
@@ -46,7 +46,7 @@ port 8080 (`ws://localhost:8080/ws`, stream id `demo`) and creates
 source file.
 
 Requirements: Node.js 20+, `ffmpeg` and `ffprobe` in `PATH` (with `libx264`
-and `libopus`), and a Chromium browser with WebCodecs. WebGPU enables
+and `libopus`), and a Chromium browser with WebCodecs. WebGPU will enable
 post-processing.
 
 ## Features
@@ -59,9 +59,16 @@ post-processing.
   video on/off and manual quality selection.
 - 10 s buffer gate before start/resume; stalls hold audio, video and
   progress at the same point.
-- Interrupts (mute, insert, cut) at video level and session level.
 - Playback keeps running in a hidden tab (Worker timer).
 - See [docs/architecture.md](docs/architecture.md) for how it works.
+
+## Planned
+
+- Interrupts (mute, insert, cut) at video level and session level.
+- Subtitles: ASS/SSA with SubtitlesOctopus, SRT/VTT with a built-in renderer,
+  and a cue API.
+- Post-processing filters with WGSL, screenshot, and subtitle overlay
+  composition.
 
 ## Roadmap
 
