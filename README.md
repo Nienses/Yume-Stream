@@ -19,12 +19,12 @@ HLS and DASH are designed around a fixed manifest. Live changes are
 possible, but they need extra infrastructure. In Yume-Stream, the timeline
 plan and interrupts are the core model:
 
-- **Interrupts while playing.** Add, replace or mute parts of the stream
-  (mute, insert, cut) without a reload or a restart.
-- **Two scopes.** A rule on the stream applies to every viewer. A session
-  instruction changes only one viewer.
-- **Media control in the player API.** Quality with ABR, pitch-preserving
-  playback rate, filters, subtitles and screenshot are part of the API plan.
+- **Interrupts while playing (planned).** Add, replace or mute parts of the
+  stream (mute, insert, cut) without a reload or a restart.
+- **Two scopes (planned).** A rule on the stream applies to every viewer. A
+  session instruction changes only one viewer.
+- **Media control in the player API.** Quality with ABR and pitch-preserving
+  playback rate work today. Filters, subtitles and screenshot are planned.
 - **No MSE or fMP4.** The server sends packets over WebSocket and the client
   decodes them with WebCodecs (H.264 + Opus). Each viewer has their own
   position; sessions share one encode cache per stream.
