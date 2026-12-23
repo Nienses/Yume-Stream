@@ -23,8 +23,9 @@ plan and interrupts are the core model:
   (mute, insert, cut) without a reload or a restart.
 - **Two scopes.** A rule on the stream applies to every viewer. A session
   instruction changes only one viewer.
-- **Media control in the player API.** Quality with ABR and pitch-preserving
-  playback rate work today. Filters, subtitles and screenshot are planned.
+- **Media control in the player API.** Quality with ABR, pitch-preserving
+  playback rate and subtitles (ASS, SRT, WebVTT) work today. Filters and
+  screenshot are planned.
 - **No MSE or fMP4.** The server sends packets over WebSocket and the client
   decodes them with WebCodecs (H.264 + Opus). Each viewer has their own
   position; sessions share one encode cache per stream.
@@ -40,8 +41,11 @@ npm run example
 Open <http://localhost:8081> in Chrome or Edge. The test server uses
 `media/test4.mp4` as stream `demo`, and creates the test video and a small
 `media/clip.mp4` for the interrupt buttons with ffmpeg if they do not exist.
-It listens on port 8080 (`ws://localhost:8080/ws`). Use `PORT`, `PAGE_PORT`
-and `MEDIA` environment variables to change the ports or the source file.
+It also creates sample subtitle tracks in `media/` (SRT, WebVTT and ASS) and
+serves them for the subtitle select on the test page. ASS uses SubtitlesOctopus;
+the test server serves its files from the `libass-wasm` dev dependency. It
+listens on port 8080 (`ws://localhost:8080/ws`). Use `PORT`, `PAGE_PORT` and
+`MEDIA` environment variables to change the ports or the source file.
 
 Requirements: Node.js 20+, `ffmpeg` and `ffprobe` in `PATH` (with `libx264`
 and `libopus`), and a Chromium browser with WebCodecs. WebGPU will enable
@@ -60,6 +64,11 @@ post-processing.
 - Interrupts (mute, insert, cut) at video level (stream rules) and session
   level (`applySchedule`, `cancelInstruction`). A late interrupt starts
   after the buffered media, with no seek back.
+- Subtitles: SRT and WebVTT with a built-in text renderer, ASS/SSA with
+  SubtitlesOctopus (libass in a Worker), several tracks per stream
+  (`setSubtitleTrack`), and a timed text cue API (`getSubtitleCues`,
+  `getActiveCues`, `cue` event). Subtitles follow the main source timeline
+  through inserted clips.
 - Playback keeps running in a hidden tab (Worker timer).
 - See [docs/architecture.md](docs/architecture.md) for how it works.
 
@@ -83,10 +92,8 @@ Machine: Intel Core i5-12500H (16 threads), 15 GB RAM, Node.js 26, ffmpeg
 
 ## Planned
 
-- Subtitles: ASS/SSA with SubtitlesOctopus, SRT/VTT with a built-in renderer,
-  and a cue API.
-- Post-processing filters with WGSL, screenshot, and subtitle overlay
-  composition.
+- Post-processing filters with WGSL and screenshot (with or without
+  subtitles).
 
 ## Roadmap
 
@@ -97,7 +104,7 @@ Machine: Intel Core i5-12500H (16 threads), 15 GB RAM, Node.js 26, ffmpeg
   WebGPU render, WebGL2 fallback; small test page.
 - [x] **Step 3:** playback controls (rate, video on/off), quality ladder, shared segment cache and ABR.
 - [x] **Step 4:** interrupt engine: video-level rules and session schedules.
-- [ ] **Step 5:** subtitles: ASS (SubtitlesOctopus), SRT/VTT renderer, cue API.
+- [x] **Step 5:** subtitles: ASS (SubtitlesOctopus), SRT/VTT renderer, cue API.
 - [ ] **Step 6:** post-processing filters, screenshot, subtitles overlay composition.
 - [ ] **Step 7:** examples, tests, HLS support (later stage).
 

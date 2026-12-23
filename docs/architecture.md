@@ -40,6 +40,14 @@ decisions for v1. For a quick overview, see the [README](../README.md).
 - Opens its own HTTP + WebSocket server (`createYumeServer`).
 - A **stream** has an ID, a main video source, a shared **rendition ladder**
   (e.g. 1080p / 720p / 480p) and zero or more subtitle tracks.
+- Subtitle tracks are local ASS/SSA, SRT or WebVTT files given to
+  `createStream({ subtitles: [{ id?, label, language, file, format? }] })`.
+  Files are read and validated when the stream is created (format from the
+  extension unless set, 4 MB limit, unique IDs, default IDs `sub-1`, `sub-2`,
+  ...). Track attributes (id, label, language, format) are in
+  `info.attributes.subtitles`. The file text is sent only on `requestSubtitle`
+  with the `subtitle` message; an unknown ID returns `unknown_subtitle` and a
+  request before `hello` returns `not_ready`.
 - A viewer connects with a WebSocket. Each connection is one **session**.
   Active streams can list their attributes to their owner.
 - Media sources are files registered on the server by the owner. Clients
@@ -154,7 +162,8 @@ events and in `streamInfo`.
 
 The test page has buttons to try an insert, a video cut, an audio mute and
 a video mute on session level, plus a clear button. A late press appears
-when the current buffer runs out.
+when the current buffer runs out. It also lists the stream's subtitle tracks
+in a select (Off by default).
 
 ## Client (`@yume-stream/client`)
 
@@ -183,17 +192,43 @@ when the current buffer runs out.
   dropped. This lets a cut or insert switch sources mid-stream without
   losing the frames between the decode horizon and the cut point.
 - **Decode:** WebCodecs (`VideoDecoder` for H.264, `AudioDecoder` for Opus).
-- **Render:** the video frame, optional WGSL post-processing on WebGPU,
-  then subtitles on a virtual canvas, then one copy to the real canvas.
+- **Render:** the video renderer draws to an offscreen video canvas.
+  SRT/VTT text and ASS draw to separate transparent overlay canvases. The
+  frame loop copies the video canvas and at most one subtitle layer to the
+  visible canvas. The same virtual canvases are the base for Step 6 filters
+  and screenshots (post-processing on WebGPU runs before composition).
   - WebGPU available: post-processing runs before the frame is drawn.
   - No WebGPU: WebGL fallback. Video and subtitles work; post-processing
     is disabled.
 - **Post-processing:** `postProcess('wgsl', ...)` takes WGSL code.
   Built-in filters (`saturation`, `brightness`, `contrast`, ...) are in
   the core. GLSL is not used.
-- **Subtitles:** ASS/SSA with SubtitlesOctopus (libass in a Web Worker),
-  SRT and VTT with a small built-in renderer. Several tracks per stream,
-  chosen by the client. Subtitles are also available as timed text cues.
+- **Subtitles:** `setSubtitleTrack(id | null)` picks a track or turns them
+  off (off by default). Track data is requested once with `requestSubtitle`
+  and cached; `subtitleTrackLoaded` tells when it is ready. Events:
+  `subtitleTrack` (selection or loaded state) and `cue` (active cue set
+  changed). Cue API: `getSubtitleCues(trackId?)` returns timed text cues
+  `{ start, end, text, index }` in seconds on the effective timeline (loads
+  the track if needed); `getActiveCues()` returns the cues at the current
+  position.
+  - **Time base:** subtitle files are timed on the main source timeline. The
+    client maps the output position through `info.timeline`: on a main piece
+    it uses `piece.in + (output - piece.start)`; on an inserted clip it hides
+    main subtitles. Inserted clips shift later cues on the output timeline; a
+    cue that spans an insert becomes two output cues with the same `index`.
+    `plan` updates (insert added or removed) re-map cues without a reload.
+  - **SRT/VTT:** small built-in 2D text renderer (bottom center, wrapping,
+    outline, multi-line; `subtitles.style` sets font family/size/colors/
+    margins). Inline tags are stripped and VTT cue settings (position, line)
+    are ignored in v1.
+  - **ASS/SSA:** SubtitlesOctopus (libass in a Web Worker). The app hosts
+    `subtitles-octopus.js`, the worker, WASM and fonts and passes their URLs
+    in `subtitles.octopus` (`scriptUrl`, `workerUrl`, `legacyWorkerUrl`,
+    `fallbackFont`, `fonts`, `availableFonts`, `targetFps`); the script is
+    loaded on demand. SubtitlesOctopus draws asynchronously on its own
+    overlay canvas and the compositor copies it when it paints. Plain-text
+    cues for ASS come from `Dialogue:` lines (override tags removed, drawing
+    events skipped); styling stays with libass.
 - **Screenshot:** returns base64. Option `includeSubtitles` selects with or
   without subtitles. The image is taken from the virtual-canvas inputs,
   not from the physical canvas.
@@ -250,7 +285,7 @@ when the current buffer runs out.
 - **Stream info:** the server sends the stream info unchanged. The client
   shows past, active and planned interrupts only if the developer asks.
 - **Controls:** volume/mute, playback rate, pause/resume, seek, rendition
-  selection, video on/off, and filters.
+  selection, video on/off, subtitles, and filters.
 
 ## Repository layout
 
@@ -286,14 +321,19 @@ yume-stream/
 │   │       └── index.ts
 │   └── client/                  @yume-stream/client
 │       └── src/
-│           ├── index.ts         YumeStream (connect, play, pause, seek, quality, events)
+│           ├── index.ts         YumeStream (connect, play, pause, seek, quality, subtitles, events)
 │           ├── abr.ts           ABR controller (media lead water marks)
 │           ├── transport.ts     WebSocket transport
 │           ├── audio.ts         audio output, playback clock and rate
 │           ├── stretch.ts       WSOLA pitch-preserving time stretcher
-│           └── renderer.ts      WebGPU renderer, WebGL2 fallback
+│           ├── renderer.ts      WebGPU renderer, WebGL2 fallback
+│           ├── compositor.ts    video + subtitle overlay composition to the visible canvas
+│           ├── subtitle-controller.ts  track selection, cue map, overlay state
+│           ├── subtitle-parse.ts       SRT/VTT/ASS parsers, timeline mapping
+│           ├── subtitle-render.ts      built-in SRT/VTT text renderer and style
+│           └── subtitle-octopus.ts     SubtitlesOctopus loader and wrapper
 └── examples/
-    ├── test-server/server.mjs   test media server + static page server
+    ├── test-server/server.mjs   test media server + static page server, sample subtitle/font/Octopus assets
     └── test-client/             index.html + main.ts test page
 ```
 
@@ -307,7 +347,9 @@ yume-stream/
   the binary header in `packages/protocol/src/packet.ts`.
 - Session instructions arrive in advance; late ones trigger on-demand
   encoding of the extra source.
-- ASS/SSA via SubtitlesOctopus; SRT/VTT via a built-in renderer.
+- ASS/SSA via SubtitlesOctopus (app-hosted files); SRT/VTT via a built-in
+  text renderer. Subtitles are timed on the main source timeline and follow
+  inserts; plain-text cues are available for every format.
 - Screenshot from virtual-canvas inputs, base64 result.
 - Packages: `@yume-stream/protocol`, `@yume-stream/server`,
   `@yume-stream/client`.
