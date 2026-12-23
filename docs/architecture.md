@@ -72,9 +72,24 @@ decisions for v1. For a quick overview, see the [README](../README.md).
   the clock.
 - A track (audio or video) can be **muted, replaced or extended** on a
   buffer (ring-buffer style) without stopping the stream or restarting it.
-- Stream attributes (duration, quality list, tracks, timeline pieces and
-  interrupts) are computed at stream start and again at every interrupt,
-  and sent to clients.
+- Stream attributes (duration, quality list, tracks, timeline pieces,
+  mutes and interrupts) are computed at stream start and again at every
+  interrupt, and sent to clients.
+- The **plan engine** (`plan.ts`) turns the stream rules and one session's
+  instructions into the effective plan: output timeline pieces, per-track
+  runs (output range mapped to a source and source in-point) and muted
+  ranges. Each source has its own segment cache in the stream runtime, so
+  insert and cut sources share encode work across sessions too.
+- Interrupts are validated against the registered sources at schedule time
+  (source exists, in/out inside the source, range inside the main timeline).
+  An invalid instruction returns an `invalid_instruction` error and does
+  not change the plan.
+- A plan change (schedule, cancel or a stream rule change) during playback
+  does not reset the client. It bumps the epoch, sends the `interrupt`
+  message(s) and a `plan` message with the new info, then both pumps
+  continue at the end of the media already sent (per track). The client
+  keeps its decoders, queues, buffers and position. A muted range has no
+  media packets for that track; the client gets the ranges in `info.mutes`.
 
 ## Interrupts
 
@@ -83,9 +98,21 @@ Tracks are `video` or `audio`.
 
 | Instruction | Effect | Duration |
 |---|---|---|
-| `mute` | Turn a track of a source off from `from` to `to`. Audio is silence, video holds its last frame. | Same |
-| `insert` (splice) | Play another source at `at`. The main timeline waits at `at` and continues after the insert. | Grows by the insert length |
-| `cut` | Replace the range `[at, at + duration)` of a track with another source. The main source keeps running under it. | Same |
+| `mute` | Turn a track of the main source off from `from` to `to`. Audio is silence, video holds its last frame. | Same |
+| `insert` (splice) | Play another source at `at` (optionally `in`/`out`). The main timeline waits at `at` and continues after the insert. | Grows by the insert length |
+| `cut` | Replace the range `[at, at + duration)` of a track with another source (`with.sourceId`, `with.in`). The main source keeps running under it. | Same |
+
+Interrupts run at two scopes:
+
+- **Video-level rules** belong to the stream. The server owner adds and
+  removes them with `addVideoInterrupt(streamId, instruction)`,
+  `removeVideoInterrupt(streamId, id)` and lists them with
+  `getVideoInterrupts(streamId)`. Every session of the stream gets the new
+  plan (new epoch) at its current position.
+- **Session instructions** come from one client with
+  `applySchedule(instructions, { replace })` (the `schedule` message) and
+  `cancelInstruction(id)`. They change only that session. `cancelInstruction`
+  removes a session instruction, not a stream rule.
 
 Example session schedule from a client:
 
@@ -100,13 +127,30 @@ Example session schedule from a client:
 }
 ```
 
-Session instructions must arrive before playback reaches their point.
-If one arrives late, the server encodes the extra source on demand;
-this causes a short delay.
+Session instructions that arrive in advance keep their point on the main
+timeline. An instruction that arrives when its point is already behind
+the media sent to the client (a late interrupt, e.g. a button press while
+the client has 10 s buffered) is moved to the send frontier: it starts from
+the first packet not sent yet and keeps its length. The client sees it
+after the buffered media is used up, with no seek back and no re-buffer.
 
-Each plan change increases the **epoch**. Media packets carry the epoch
-they belong to. On a change, the client drops buffered packets from the
-old epoch and continues with the new plan at once.
+For a mid-stream change, `schedule` with `replace: true` replaces only
+instructions that have not started yet. A splice (`insert`) that already
+started stays in the plan so the output timeline stays continuous; past
+mutes and cuts are dropped. `cancelInstruction` on a started splice returns
+`instruction_passed`.
+
+Each plan change increases the **epoch** and sends an `interrupt` message
+(the added, scheduled or cancelled interrupt with status and `outputTime`).
+A full reset (connect, seek) sends `info` and the client drops its decoders,
+queues and buffer. A mid-stream change sends `plan`: the client replaces its
+stream info and epoch, keeps buffered media, and accepts the new epoch's
+packets at once. The client exposes the change as the `info`/`interrupt`
+events and in `streamInfo`.
+
+The test page has buttons to try an insert, a video cut, an audio mute and
+a video mute on session level, plus a clear button. A late press appears
+when the current buffer runs out.
 
 ## Client (`@yume-stream/client`)
 
@@ -119,6 +163,21 @@ old epoch and continues with the new plan at once.
   to their own buttons.
 - **Transport:** WebSocket. Control messages are JSON. Media packets are
   binary frames with a 32-byte header (see `@yume-stream/protocol`).
+- **Interrupts:** `applySchedule(instructions, { replace })` and
+  `cancelInstruction(id)` send session instructions. A mid-stream plan
+  change arrives as a `plan` message; the client updates its info, epoch and
+  duration but keeps its decoders, queues, buffered media and position. A
+  full reset (`info`) still happens on connect and seek.
+- **Muted ranges:** `info.mutes` lists output ranges where a track has no
+  packets. The buffer gate counts a muted range as available media. During
+  a video mute the player holds the last rendered frame and keeps the audio
+  clock running without a stall. During an audio mute it keeps playing
+  video with silence on the audio track.
+- **Video configs in order:** config packets (avcC) enter the video queue
+  and are applied when the decoder reaches them. Earlier queued packets from
+  the old source still decode; packets at or after the config time are
+  dropped. This lets a cut or insert switch sources mid-stream without
+  losing the frames between the decode horizon and the cut point.
 - **Decode:** WebCodecs (`VideoDecoder` for H.264, `AudioDecoder` for Opus).
 - **Render:** the video frame, optional WGSL post-processing on WebGPU,
   then subtitles on a virtual canvas, then one copy to the real canvas.
@@ -211,9 +270,10 @@ yume-stream/
 │   ├── server/                  @yume-stream/server
 │   │   └── src/
 │   │       ├── server.ts        YumeServer, createYumeServer, sources and streams
-│   │       ├── session.ts       one WebSocket session, pump, seek and quality switch
+│   │       ├── session.ts       one WebSocket session, plan pump, seek, schedule, quality switch
+│   │       ├── plan.ts          interrupt plan engine (insert/cut/mute, runs, mutes)
 │   │       ├── encoder.ts       ffmpeg pipeline (libx264 + libopus), packets
-│   │       ├── cache.ts         shared segment cache (video per rendition, audio once)
+│   │       ├── cache.ts         shared segment cache per source (video per rendition, audio once)
 │   │       ├── probe.ts         ffprobe metadata
 │   │       ├── avc.ts           Annex B splitter, SPS/PPS -> avcC, codec string
 │   │       ├── ogg.ts           Ogg Opus reader, OpusHead, packet durations

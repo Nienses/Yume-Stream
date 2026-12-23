@@ -11,6 +11,8 @@ import {
   PacketTrack,
   PROTOCOL_VERSION,
   type ClientMessage,
+  type Instruction,
+  type InterruptInfo,
   type PacketHeader,
   type ServerMessage,
   type StreamId,
@@ -94,6 +96,8 @@ const BUFFER_SLACK_US = 100_000;
 const DECODE_AHEAD_US = 2_000_000;
 /** Maximum video chunks in the decoder queue before new packets wait in the packet queue. */
 const MAX_DECODE_QUEUE = 16;
+/** A decoded frame this far ahead of the playhead still counts as usable video. */
+const FRAME_GAP_TOLERANCE_US = 500_000;
 /** Time after a hold starts before ABR may step down while buffering, in milliseconds. */
 const ABR_HOLD_GRACE_MS = 2500;
 /** Playback rate limits. */
@@ -186,6 +190,8 @@ export interface YumeEventMap {
   qualitySwitch: QualitySwitchEvent;
   /** The picture stopped advancing or started again (any cause: quality switch, network, decode). */
   stall: StallEvent;
+  /** An interrupt was added or cancelled by a plan change (session or stream). */
+  interrupt: InterruptInfo;
   ended: undefined;
   error: Error;
 }
@@ -196,12 +202,20 @@ interface BufferedFrame {
   durUs: number;
 }
 
-interface EncodedVideoPacket {
-  data: Uint8Array;
-  timestampUs: number;
-  durationUs: number;
-  keyframe: boolean;
-}
+type VideoQueueItem =
+  | {
+      kind: 'packet';
+      data: Uint8Array;
+      timestampUs: number;
+      durationUs: number;
+      keyframe: boolean;
+    }
+  | {
+      kind: 'config';
+      avcC: Uint8Array;
+      timestampUs: number;
+      rendition: number;
+    };
 
 type AudioItem =
   | { kind: 'config'; description: Uint8Array; timestampUs: number }
@@ -236,8 +250,11 @@ export class YumeStream {
   private audioProcessing = false;
   private audioWorkerToken = 0;
   private frames: BufferedFrame[] = [];
-  /** Received video packets, decoded only up to DECODE_AHEAD_US ahead of the playhead. */
-  private videoPackets: EncodedVideoPacket[] = [];
+  /** True while a queued video config waits for the decoder to drain, so no reset loses frames. */
+  private videoConfigBusy = false;
+
+  /** Received video configs and packets, processed in arrival order; packets are decoded only up to DECODE_AHEAD_US ahead of the playhead. */
+  private videoPackets: VideoQueueItem[] = [];
   /** Media end of the video packets received for the current rendition, in microseconds. */
   private renditionEndUs = 0;
   private renderedFrame: BufferedFrame | null = null;
@@ -377,6 +394,29 @@ export class YumeStream {
   seek(time: number): void {
     if (!this.info || this.destroyed) return;
     this.seekInternal(time);
+  }
+
+  /**
+   * Send session-level interrupt instructions (mute, insert, cut) to the
+   * server. They change only this session. The server starts a new epoch at
+   * the current position; playback continues with the new plan.
+   */
+  applySchedule(instructions: Instruction[], options: { replace?: boolean } = {}): void {
+    if (!this.info || this.destroyed) return;
+    this.transport?.send({
+      type: 'schedule',
+      schedule: {
+        scope: 'session',
+        ...(options.replace === true ? { replace: true } : {}),
+        instructions,
+      },
+    });
+  }
+
+  /** Remove one of this session's interrupt instructions by ID. */
+  cancelInstruction(id: string): void {
+    if (!this.info || this.destroyed) return;
+    this.transport?.send({ type: 'cancelInstruction', id });
   }
 
   setVolume(value: number): void {
@@ -633,22 +673,66 @@ export class YumeStream {
     this.sendProgress();
   }
 
+  /** True when the track is in a planned muted range at `posUs`. */
+  private isMutedAt(track: 'video' | 'audio', posUs: number): boolean {
+    const mutes = this.info?.mutes;
+    if (!mutes || mutes.length === 0) return false;
+    const pos = posUs / 1_000_000;
+    for (const mute of mutes) {
+      if (mute.track === track && pos >= mute.start && pos < mute.end) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Extend a media end with planned muted ranges that touch it, so a muted
+   * track does not count as missing media. Takes and returns microseconds.
+   */
+  private coveredEndUs(track: 'video' | 'audio', baseUs: number): number {
+    const mutes = this.info?.mutes;
+    if (!mutes || mutes.length === 0) return baseUs;
+    let endSec = baseUs / 1_000_000;
+    const slackSec = BUFFER_SLACK_US / 1_000_000;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const mute of mutes) {
+        if (mute.track !== track) continue;
+        if (mute.start <= endSec + slackSec && mute.end > endSec) {
+          endSec = mute.end;
+          changed = true;
+        }
+      }
+    }
+    return Math.max(baseUs, Math.round(endSec * 1_000_000));
+  }
+
   /** True when enough media for a smooth run is buffered ahead of `posUs`. */
   private bufferReady(posUs: number): boolean {
     const remaining = Math.max(0, this.durationUs - posUs);
     const needUs = Math.min(BUFFER_AHEAD_US, remaining);
+    const videoEndUs = this.coveredEndUs('video', this.renditionEndUs);
+    const audioEndUs = this.coveredEndUs('audio', this.mediaEndUs.audio);
     if (this.videoOn) {
       if (!this.endedReceived) {
-        if (this.renditionEndUs + BUFFER_SLACK_US - posUs < needUs) return false;
-        if (this.info?.attributes.audio && this.mediaEndUs.audio + BUFFER_SLACK_US - posUs < needUs) {
+        if (videoEndUs + BUFFER_SLACK_US - posUs < needUs) return false;
+        if (this.info?.attributes.audio && audioEndUs + BUFFER_SLACK_US - posUs < needUs) {
           return false;
         }
       }
       // The first frame at the resume position must be decoded and ready.
+      // A planned mute starting just ahead also counts: the clock advances
+      // into the mute and holds the last picture.
       if (!this.videoConfigured) return false;
-      if (!this.hasFrameAt(posUs)) return false;
+      if (
+        !this.isMutedAt('video', posUs) &&
+        !this.hasFrameAt(posUs) &&
+        !this.isMutedAt('video', posUs + FRAME_GAP_TOLERANCE_US)
+      ) {
+        return false;
+      }
     } else if (!this.endedReceived) {
-      if (this.info?.attributes.audio && this.mediaEndUs.audio + BUFFER_SLACK_US - posUs < needUs) {
+      if (this.info?.attributes.audio && audioEndUs + BUFFER_SLACK_US - posUs < needUs) {
         return false;
       }
     }
@@ -658,6 +742,11 @@ export class YumeStream {
   private hasFrameAt(posUs: number): boolean {
     const first = this.frames[0];
     if (first && first.tsUs <= posUs + 1_000) return true;
+    // A decoded frame just ahead of the position is also usable: the clock
+    // advances to it. Without this, a short gap (decoder hiccup or a
+    // non-frame-aligned cut) would hold playback forever at a position that
+    // no buffered frame covers.
+    if (first && first.tsUs > posUs && first.tsUs - posUs <= FRAME_GAP_TOLERANCE_US) return true;
     // The frame already on screen also counts while it still covers the position.
     const shown = this.renderedFrame;
     if (!shown || shown.tsUs > posUs + 1_000) return false;
@@ -670,10 +759,12 @@ export class YumeStream {
     const needUs = Math.min(BUFFER_AHEAD_US, remaining);
     const parts = [`need ${(needUs / 1_000_000).toFixed(1)}s buffered ahead`];
     if (this.videoOn) {
-      parts.push(`video ${(Math.max(0, this.renditionEndUs - posUs) / 1_000_000).toFixed(1)}s`);
+      const videoEnd = this.coveredEndUs('video', this.renditionEndUs);
+      parts.push(`video ${(Math.max(0, videoEnd - posUs) / 1_000_000).toFixed(1)}s`);
     }
     if (this.info?.attributes.audio) {
-      parts.push(`audio ${(Math.max(0, this.mediaEndUs.audio - posUs) / 1_000_000).toFixed(1)}s`);
+      const audioEnd = this.coveredEndUs('audio', this.mediaEndUs.audio);
+      parts.push(`audio ${(Math.max(0, audioEnd - posUs) / 1_000_000).toFixed(1)}s`);
     }
     if (Math.abs(this.playbackRateValue - 1) > 0.001) parts.push(`at ${this.playbackRateValue}x`);
     return parts.join(', ');
@@ -845,6 +936,12 @@ export class YumeStream {
       case 'info':
         this.onInfo(message.info);
         break;
+      case 'plan':
+        this.onPlan(message.info);
+        break;
+      case 'interrupt':
+        this.emit('interrupt', message.interrupt);
+        break;
       case 'end':
         if (message.epoch === this.currentEpoch) {
           this.endedReceived = true;
@@ -863,7 +960,7 @@ export class YumeStream {
         break;
       }
       default:
-        // interrupt and subtitle messages arrive in later steps.
+        // subtitle messages arrive in a later step.
         break;
     }
   }
@@ -896,6 +993,19 @@ export class YumeStream {
     this.emit('info', info);
   }
 
+  /**
+   * Mid-stream plan change: replace the stream info and epoch but keep the
+   * decoders, queues, buffers and playback position. The buffered media
+   * already received stays valid; new packets use the new epoch and plan.
+   */
+  private onPlan(info: StreamInfo): void {
+    this.info = info;
+    this.currentEpoch = info.attributes.epoch;
+    this.durationUs = info.attributes.duration * 1_000_000;
+    this.sendProgress();
+    this.emit('info', info);
+  }
+
   // ---- Media packets ----
 
   private onPacket(header: PacketHeader, payload: Uint8Array): void {
@@ -909,7 +1019,7 @@ export class YumeStream {
     if (header.track === PacketTrack.Video) {
       if (!this.videoOn) return;
       if (isConfig) {
-        this.configureVideo(payload, header);
+        this.enqueueVideoConfig(payload, header);
       } else if (!this.pendingRendition) {
         if (mediaEndUs > this.mediaEndUs.video) this.mediaEndUs.video = mediaEndUs;
         if (mediaEndUs > this.renditionEndUs) this.renditionEndUs = mediaEndUs;
@@ -917,6 +1027,7 @@ export class YumeStream {
         this.lastVideoPacketMs = nowMs;
         if (isKeyframe) this.lastVideoKeyframeMs = nowMs;
         this.videoPackets.push({
+          kind: 'packet',
           data: payload,
           timestampUs: header.timestampUs,
           durationUs: header.durationUs,
@@ -944,7 +1055,14 @@ export class YumeStream {
     }
   }
 
-  private configureVideo(avcC: Uint8Array, header: PacketHeader): void {
+  /**
+   * A video config packet arrived. Configs are applied in stream order when
+   * the decoder reaches them: a source switch (insert/cut) changes the
+   * in-band stream at the config timestamp while earlier packets from the
+   * old source are still queued. Keep queued packets before the config time,
+   * drop the ones at/after it, and put the config in the queue.
+   */
+  private enqueueVideoConfig(avcC: Uint8Array, header: PacketHeader): void {
     const info = this.info;
     if (!info) return;
     const renditions = info.attributes.renditions;
@@ -954,33 +1072,21 @@ export class YumeStream {
     const previousRendition = this.videoRendition;
     const switching = previousRendition !== null && previousRendition !== rendition.index;
 
-    if (!this.videoDecoder) {
-      this.videoDecoder = new VideoDecoder({
-        output: (frame) => this.onVideoFrame(frame),
-        error: (err) => this.emit('error', err),
-      });
-    }
-    try {
-      if (this.videoDecoder.state === 'configured') this.videoDecoder.reset();
-      this.videoDecoder.configure({
-        codec: rendition.codec,
-        codedWidth: rendition.width,
-        codedHeight: rendition.height,
-        optimizeForLatency: true,
-        // AVC codec registration: packets are Annex B, so no avcC description is needed.
-        avc: { format: 'annexb' },
-      } as VideoDecoderConfig);
-      this.videoConfigured = true;
-    } catch (err) {
-      this.emit('error', err instanceof Error ? err : new Error(String(err)));
-    }
-    void avcC;
-
-    // Any video config starts a fresh packet stream: drop queued encoded
-    // packets and decoded frames at or after the config time (the server
-    // sends those frames again from the new segment).
+    // Keep earlier items (packets and pending configs before this point) and
+    // queue this config after them. Items at/after the config time belong to
+    // the old source/rendition and are dropped.
+    const remainingPackets: VideoQueueItem[] = this.videoPackets.filter(
+      (item) => item.timestampUs < header.timestampUs,
+    );
+    remainingPackets.push({
+      kind: 'config',
+      avcC: new Uint8Array(avcC),
+      timestampUs: header.timestampUs,
+      rendition: rendition.index,
+    });
+    this.videoPackets = remainingPackets;
     this.pendingRendition = false;
-    this.videoPackets = [];
+    // Media after the config time is new (old ahead packets were dropped).
     this.mediaEndUs.video = header.timestampUs;
     this.renditionEndUs = header.timestampUs;
     this.abr.resetMedia();
@@ -1006,9 +1112,9 @@ export class YumeStream {
       });
     }
 
-    // The decoder now switches to the new rendition. The old frames are gone
-    // at/after header.timestampUs, so a visible gap starts here and ends when
-    // the first new frame is rendered.
+    // The decoder switches to the new rendition at this point. The old
+    // frames are gone at/after header.timestampUs, so a visible gap starts
+    // here and ends when the first new frame is rendered.
     if (switching) {
       const active = this.activeQualitySwitch;
       if (active && active.rendition === rendition.index) {
@@ -1039,6 +1145,54 @@ export class YumeStream {
         });
       }
     }
+  }
+
+  /** Flush pending decoded frames, then reset and configure for a queued config. */
+  private async flushAndApplyVideoConfig(item: Extract<VideoQueueItem, { kind: 'config' }>): Promise<void> {
+    const generation = this.mediaGeneration;
+    const decoder = this.videoDecoder;
+    if (decoder && decoder.state === 'configured') {
+      try {
+        await decoder.flush();
+      } catch {
+        // reset()/close() cancelled the flush (seek, full reset, destroy).
+      }
+    }
+    if (this.destroyed || this.mediaGeneration !== generation) return;
+    this.videoConfigBusy = false;
+    this.applyVideoConfig(item);
+    this.pumpVideoDecode(this.positionUs);
+  }
+
+  /** Reset and configure the video decoder for a queued config item. */
+  private applyVideoConfig(item: Extract<VideoQueueItem, { kind: 'config' }>): void {
+    const info = this.info;
+    if (!info) return;
+    const renditions = info.attributes.renditions;
+    const rendition =
+      renditions.find((r) => r.index === item.rendition) ?? renditions[renditions.length - 1] ?? null;
+    if (!rendition) return;
+    if (!this.videoDecoder) {
+      this.videoDecoder = new VideoDecoder({
+        output: (frame) => this.onVideoFrame(frame),
+        error: (err) => this.emit('error', err),
+      });
+    }
+    try {
+      if (this.videoDecoder.state === 'configured') this.videoDecoder.reset();
+      this.videoDecoder.configure({
+        codec: rendition.codec,
+        codedWidth: rendition.width,
+        codedHeight: rendition.height,
+        optimizeForLatency: true,
+        // AVC codec registration: packets are Annex B, so no avcC description is needed.
+        avc: { format: 'annexb' },
+      } as VideoDecoderConfig);
+      this.videoConfigured = true;
+    } catch (err) {
+      this.emit('error', err instanceof Error ? err : new Error(String(err)));
+    }
+    void item.avcC;
   }
 
   /** Add one audio item and drain the queue in order. */
@@ -1126,11 +1280,22 @@ export class YumeStream {
    * frames in memory.
    */
   private pumpVideoDecode(posUs: number): void {
-    const decoder = this.videoDecoder;
-    if (!decoder || !this.videoConfigured) return;
+    if (this.videoConfigBusy) return;
     const horizonUs = posUs + DECODE_AHEAD_US;
     while (this.videoPackets.length > 0) {
       const next = this.videoPackets[0]!;
+      if (next.kind === 'config') {
+        // Apply a queued config in order, after earlier packets are decoded
+        // and their frames delivered. Resetting the decoder while Android
+        // hardware decoding still has frames in flight drops those frames
+        // (a gap at every plan/source boundary).
+        this.videoPackets.shift();
+        this.videoConfigBusy = true;
+        void this.flushAndApplyVideoConfig(next);
+        break;
+      }
+      const decoder = this.videoDecoder;
+      if (!decoder || !this.videoConfigured) break;
       if (next.timestampUs > horizonUs) break;
       if (decoder.decodeQueueSize >= MAX_DECODE_QUEUE) break;
       this.videoPackets.shift();
@@ -1243,6 +1408,8 @@ export class YumeStream {
   private updateAbr(nowMs: number): void {
     if (this.qualityMode !== 'auto' || !this.info || !this.videoOn) return;
     if (this.playbackState !== 'playing') return;
+    // A muted picture has no packets by design; do not step down for it.
+    if (this.isMutedAt('video', this.positionUs)) return;
     // Near the end of the stream the lead is small because little media is left,
     // not because the connection is slow.
     if (this.endedReceived || this.durationUs - this.positionUs < 2_000_000) return;
@@ -1277,6 +1444,7 @@ export class YumeStream {
     this.lastRenderMs = null;
     this.mediaEndUs = { video: 0, audio: 0 };
     this.pendingRendition = false;
+    this.videoConfigBusy = false;
     this.videoPackets = [];
     this.renditionEndUs = 0;
     if (this.videoDecoder && this.videoDecoder.state === 'configured') this.videoDecoder.reset();
@@ -1439,6 +1607,16 @@ export class YumeStream {
       else break;
     }
     if (chosenIndex < 0) {
+      // In a planned video mute the picture holds the last frame and the
+      // audio clock keeps running: no stall and no buffer hold here.
+      if (this.videoOn && this.isMutedAt('video', posUs)) return;
+      // The next decoded frame is just ahead: let the clock advance to it
+      // instead of starting a stall that would hold the position forever.
+      const upcoming = this.frames[0];
+      if (upcoming && upcoming.tsUs > posUs && upcoming.tsUs - posUs <= FRAME_GAP_TOLERANCE_US) return;
+      // The gap ends in a planned video mute: hold the picture once the mute
+      // starts instead of stalling before it.
+      if (this.videoOn && this.isMutedAt('video', posUs + FRAME_GAP_TOLERANCE_US)) return;
       const nowMs = performance.now();
       if (
         this.playbackState === 'playing' &&

@@ -17,7 +17,7 @@
  * Env:
  *   PORT       media server port (default 8080)
  *   PAGE_PORT  test page port  (default 8081)
- *   MEDIA      path to the source video (default media/test.mp4, auto-created)
+ *   MEDIA      path to the source video (default media/test4.mp4, auto-created)
  *   HOST       listen address (default 127.0.0.1)
  *
  * Args:
@@ -43,7 +43,7 @@ const clientDir = path.resolve(here, '../test-client');
 
 const port = Number(process.env.PORT ?? 8080);
 const pagePort = Number(process.env.PAGE_PORT ?? 8081);
-const mediaPath = path.resolve(root, process.env.MEDIA ?? 'media/test3.mp4');
+const mediaPath = path.resolve(root, process.env.MEDIA ?? 'media/test4.mp4');
 
 // Listen address: --host (all interfaces), --host=<address>, or the HOST env.
 let host = process.env.HOST ?? '127.0.0.1';
@@ -83,9 +83,34 @@ if (!existsSync(mediaPath)) {
   }
 }
 
+// Short clip used by the test page's interrupt buttons (insert, cut).
+const clipPath = path.resolve(root, 'media/clip.mp4');
+if (!existsSync(clipPath)) {
+  console.log(`No clip at ${clipPath}, generating one with ffmpeg...`);
+  mkdirSync(path.dirname(clipPath), { recursive: true });
+  const result = spawnSync(
+    'ffmpeg',
+    [
+      '-y', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc2=size=1024x576:rate=30',
+      '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000',
+      '-t', '6',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac',
+      clipPath,
+    ],
+    { stdio: 'inherit' },
+  );
+  if (result.status !== 0) {
+    console.error('ffmpeg is required to generate the test clip.');
+    process.exit(1);
+  }
+}
+
 // ---- Yume-Stream media server ----
 const yume = await createYumeServer({ port, host });
 const source = await yume.addSource('main', mediaPath, { label: 'Test video' });
+await yume.addSource('clip', clipPath, { label: 'Insert clip' });
 await yume.createStream({
   id: 'demo',
   sourceId: 'main',

@@ -1,5 +1,5 @@
 import type { SourceId, StreamId, SubtitleTrackId } from './ids.js';
-import type { InterruptInfo, TimelinePiece } from './timeline.js';
+import type { InterruptInfo, MuteInterval, TimelinePiece } from './timeline.js';
 
 /**
  * Stream and media attributes.
@@ -77,4 +77,6 @@ export interface StreamInfo {
   attributes: StreamAttributes;
   timeline: TimelinePiece[];
   interrupts: InterruptInfo[];
+  /** Ranges on the effective timeline where a track is muted (no media packets). */
+  mutes: MuteInterval[];
 }

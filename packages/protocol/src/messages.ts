@@ -100,6 +100,17 @@ export interface InterruptMessage {
   interrupt: InterruptInfo;
 }
 
+/**
+ * Server -> client: the plan changed for future media without a reset.
+ * Used for a mid-stream interrupt: media already sent/buffered stays valid,
+ * the client keeps its decoders, queues and position, and only the stream
+ * info and epoch are replaced. New packets carry the new epoch.
+ */
+export interface PlanMessage {
+  type: 'plan';
+  info: StreamInfo;
+}
+
 /** Server -> client: subtitle track data. ASS goes to SubtitlesOctopus, SRT/VTT to the built-in renderer. */
 export interface SubtitleMessage {
   type: 'subtitle';
@@ -125,6 +136,7 @@ export interface ErrorMessage {
 export type ServerMessage =
   | WelcomeMessage
   | InfoMessage
+  | PlanMessage
   | InterruptMessage
   | SubtitleMessage
   | EndMessage

@@ -88,6 +88,15 @@ export interface SessionSchedule {
   instructions: Instruction[];
 }
 
+/** One range on the effective timeline where a track has no media (muted). */
+export interface MuteInterval {
+  track: TrackKind;
+  /** Start on the effective (output) timeline, in seconds (inclusive). */
+  start: number;
+  /** End on the effective (output) timeline, in seconds (exclusive). */
+  end: number;
+}
+
 /** A piece of the effective timeline after interrupts are applied. */
 export interface TimelinePiece {
   /** Piece index in playback order. */

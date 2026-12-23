@@ -5,9 +5,16 @@
 
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type { StreamId, StreamInfo, SourceAttributes } from '@yume-stream/protocol';
-import { StreamMediaCache } from './cache.js';
+import type {
+  Instruction,
+  InterruptInfo,
+  StreamId,
+  StreamInfo,
+  SourceAttributes,
+  VideoInterruptRule,
+} from '@yume-stream/protocol';
 import { probeVideoCodec } from './encoder.js';
+import { buildPlan, buildInterruptInfos, validateInstruction, type SourceLookup } from './plan.js';
 import { probeFile } from './probe.js';
 import { StreamSession, type SessionHooks } from './session.js';
 import {
@@ -156,7 +163,8 @@ export class YumeServer implements SessionHooks {
     };
     const runtime: StreamRuntime = {
       definition,
-      cache: new StreamMediaCache(definition, source.path, source.probe),
+      sourceCaches: new Map(),
+      videoRules: [],
     };
     this.streams.set(definition.id, runtime);
     return {
@@ -182,10 +190,89 @@ export class YumeServer implements SessionHooks {
       const stream = runtime.definition;
       const source = this.sources.get(stream.mainSourceId);
       if (!source) continue;
-      list.push(buildStreamInfo(stream, source, 0, 0));
+      const lookup = this.sourceLookup;
+      const interrupts = runtime.videoRules.map((rule) => ({
+        id: rule.id,
+        scope: rule.scope,
+        instruction: rule.instruction,
+      }));
+      const plan = buildPlan(interrupts, stream.mainSourceId, source.probe.duration, lookup);
+      list.push(buildStreamInfo(stream, source, plan, (id) => this.sources.get(id), 0, 0));
     }
     return list;
   }
+
+  /**
+   * Add a persistent video-level interrupt rule to a stream.
+   * Every viewer of the stream meets the rule at its point on the timeline.
+   * Active sessions of the stream restart at their current position with the
+   * new plan (new epoch).
+   */
+  addVideoInterrupt(streamId: StreamId, instruction: Instruction): InterruptInfo {
+    const runtime = this.streams.get(streamId);
+    if (!runtime) throw new Error(`Unknown stream "${streamId}"`);
+    const stream = runtime.definition;
+    const source = this.sources.get(stream.mainSourceId);
+    if (!source) throw new Error(`Main source "${stream.mainSourceId}" is missing`);
+    const error = validateInstruction(instruction, stream.mainSourceId, this.sourceLookup);
+    if (error) throw new Error(error);
+    const rule: VideoInterruptRule = {
+      id: `rule-${runtime.videoRules.length + 1}-${Math.random().toString(36).slice(2, 6)}`,
+      scope: 'video',
+      instruction,
+    };
+    runtime.videoRules.push(rule);
+    for (const session of this.sessions) {
+      session.handleStreamRuleAdded(streamId, rule.id);
+    }
+    return this.getStreamInterrupt(streamId, rule.id);
+  }
+
+  /** Remove a video-level interrupt rule by ID. Returns false when it does not exist. */
+  removeVideoInterrupt(streamId: StreamId, id: string): boolean {
+    const runtime = this.streams.get(streamId);
+    if (!runtime) return false;
+    const index = runtime.videoRules.findIndex((rule) => rule.id === id);
+    if (index < 0) return false;
+    const [rule] = runtime.videoRules.splice(index, 1);
+    if (!rule) return false;
+    for (const session of this.sessions) {
+      session.handleStreamRuleRemoved(streamId, rule);
+    }
+    return true;
+  }
+
+  /** List the video-level interrupt rules of a stream. */
+  getVideoInterrupts(streamId: StreamId): InterruptInfo[] {
+    const runtime = this.streams.get(streamId);
+    if (!runtime) return [];
+    const source = this.sources.get(runtime.definition.mainSourceId);
+    if (!source) return [];
+    const interrupts = runtime.videoRules.map((rule) => ({
+      id: rule.id,
+      scope: rule.scope,
+      instruction: rule.instruction,
+    }));
+    const plan = buildPlan(interrupts, runtime.definition.mainSourceId, source.probe.duration, this.sourceLookup);
+    return buildInterruptInfos(plan, 0).filter((entry) => entry.scope === 'video');
+  }
+
+  private getStreamInterrupt(streamId: StreamId, id: string): InterruptInfo {
+    const list = this.getVideoInterrupts(streamId);
+    const found = list.find((entry) => entry.id === id);
+    if (found) return found;
+    return { id, scope: 'video', instruction: { type: 'mute', track: 'audio', sourceId: '', from: 0, to: 0 }, status: 'scheduled' };
+  }
+
+  private readonly sourceLookup: SourceLookup = (id) => {
+    const source = this.sources.get(id);
+    if (!source) return undefined;
+    return {
+      duration: source.probe.duration,
+      hasVideo: true,
+      hasAudio: source.probe.audio !== null,
+    };
+  };
 
   // ---- SessionHooks ----
 

@@ -21,6 +21,11 @@ const statusLabel = document.querySelector<HTMLParagraphElement>('#status')!;
 const logBox = document.querySelector<HTMLPreElement>('#log')!;
 const spinner = document.querySelector<HTMLDivElement>('#spinner')!;
 const spinnerText = document.querySelector<HTMLSpanElement>('#spinner-text')!;
+const insertButton = document.querySelector<HTMLButtonElement>('#int-insert')!;
+const cutButton = document.querySelector<HTMLButtonElement>('#int-cut')!;
+const muteAudioButton = document.querySelector<HTMLButtonElement>('#int-mute-audio')!;
+const muteVideoButton = document.querySelector<HTMLButtonElement>('#int-mute-video')!;
+const clearInterruptsButton = document.querySelector<HTMLButtonElement>('#int-clear')!;
 
 // Under HTTPS the test server proxies /ws on the page's own origin.
 const WS_URL =
@@ -167,7 +172,8 @@ player.on('info', (info) => {
   const a = info.attributes;
   log(
     `info epoch=${a.epoch} duration=${a.duration.toFixed(2)}s start=${a.startTime.toFixed(2)}s ` +
-      `codec=${a.video.codec} ${a.video.width}x${a.video.height}@${a.video.frameRate}`,
+      `codec=${a.video.codec} ${a.video.width}x${a.video.height}@${a.video.frameRate} ` +
+      `pieces=${info.timeline.length} interrupts=${info.interrupts.length} mutes=${info.mutes.length}`,
   );
   seekSlider.max = String(a.duration);
   seekSlider.value = String(player.position);
@@ -233,6 +239,11 @@ player.on('state', (state) => {
   updateStatus();
 });
 
+player.on('interrupt', (i) => {
+  const at = i.outputTime !== undefined ? ` at ${i.outputTime.toFixed(1)}s` : '';
+  log(`interrupt ${i.status} ${i.scope} ${i.instruction.type} id=${i.id}${at}`);
+});
+
 player.on('ended', () => log('stream ended'));
 
 player.on('error', (error) => {
@@ -292,6 +303,53 @@ videoCheckbox.addEventListener('change', () => {
   player.setVideoEnabled(videoCheckbox.checked);
   log(`video -> ${videoCheckbox.checked ? 'on' : 'off'}`);
   updateStatus();
+});
+
+// ---- Interrupt demo buttons (session schedule, source "clip") ----
+// Each button replaces the session schedule with one instruction just ahead
+// of the current position, so the plan change starts at once.
+function interruptTarget(duration: number): number {
+  const mainDuration = player.streamInfo?.attributes.originalDuration ?? player.duration;
+  const maxAt = Math.max(0, mainDuration - duration - 0.1);
+  return Math.round(Math.min(Math.max(player.position + 0.5, 0), maxAt) * 100) / 100;
+}
+
+insertButton.addEventListener('click', () => {
+  const at = interruptTarget(3);
+  player.applySchedule([{ type: 'insert', at, sourceId: 'clip', in: 0, out: 3 }], { replace: true });
+  log(`schedule insert clip at ${at.toFixed(2)}s`);
+});
+
+cutButton.addEventListener('click', () => {
+  const at = interruptTarget(3);
+  player.applySchedule(
+    [{ type: 'cut', track: 'video', sourceId: 'main', at, duration: 3, with: { sourceId: 'clip', in: 0 } }],
+    { replace: true },
+  );
+  log(`schedule cut video at ${at.toFixed(2)}s`);
+});
+
+muteAudioButton.addEventListener('click', () => {
+  const from = interruptTarget(3);
+  player.applySchedule(
+    [{ type: 'mute', track: 'audio', sourceId: 'main', from, to: from + 3 }],
+    { replace: true },
+  );
+  log(`schedule mute audio ${from.toFixed(2)}-${(from + 3).toFixed(2)}s`);
+});
+
+muteVideoButton.addEventListener('click', () => {
+  const from = interruptTarget(3);
+  player.applySchedule(
+    [{ type: 'mute', track: 'video', sourceId: 'main', from, to: from + 3 }],
+    { replace: true },
+  );
+  log(`schedule mute video ${from.toFixed(2)}-${(from + 3).toFixed(2)}s`);
+});
+
+clearInterruptsButton.addEventListener('click', () => {
+  player.applySchedule([], { replace: true });
+  log('schedule cleared');
 });
 
 document.addEventListener('visibilitychange', () => {

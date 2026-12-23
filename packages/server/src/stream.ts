@@ -8,10 +8,11 @@ import type {
   SourceAttributes,
   StreamAttributes,
   StreamInfo,
-  TimelinePiece,
+  VideoInterruptRule,
   VideoTrackAttributes,
 } from '@yume-stream/protocol';
 import type { StreamMediaCache } from './cache.js';
+import { buildInterruptInfos, type EffectivePlan } from './plan.js';
 import type { ProbedSource } from './probe.js';
 
 export interface RegisteredSource {
@@ -47,10 +48,13 @@ export interface StreamDefinition {
   renditions: RenditionSpec[];
 }
 
-/** Everything a session needs: the stream definition and its shared media cache. */
+/** Everything a session needs: the stream definition, its shared media caches and its rules. */
 export interface StreamRuntime {
   definition: StreamDefinition;
-  cache: StreamMediaCache;
+  /** Segment cache per source, shared by all sessions of the stream. */
+  sourceCaches: Map<string, StreamMediaCache>;
+  /** Persistent video-level interrupt rules. */
+  videoRules: VideoInterruptRule[];
 }
 
 /** Parse "1500k", "2M" or "1500000" into bits per second. */
@@ -78,11 +82,13 @@ export function sourceAttributes(source: RegisteredSource): SourceAttributes {
 
 /**
  * Build the stream description for one epoch at timeline position `startTime`.
- * The timeline holds one main piece in Step 3; interrupts add more pieces.
+ * The timeline, duration, mutes and interrupts come from the effective plan.
  */
 export function buildStreamInfo(
   stream: StreamDefinition,
   source: RegisteredSource,
+  plan: EffectivePlan,
+  getSource: (id: string) => RegisteredSource | undefined,
   epoch: number,
   startTime: number,
 ): StreamInfo {
@@ -104,20 +110,36 @@ export function buildStreamInfo(
     bitrate: r.bitrate,
     codec: r.codec,
   }));
+  // Report every source the plan can use: main first, then any extra source.
+  const sourceIds = new Set<string>([source.id]);
+  for (const piece of plan.pieces) sourceIds.add(piece.sourceId);
+  for (const run of [...plan.videoRuns, ...plan.audioRuns]) sourceIds.add(run.sourceId);
+  for (const entry of plan.interrupts) {
+    const ins = entry.instruction;
+    if (ins.type === 'insert') sourceIds.add(ins.sourceId);
+    else if (ins.type === 'cut') sourceIds.add(ins.with.sourceId);
+  }
+  const sources: SourceAttributes[] = [];
+  for (const id of sourceIds) {
+    const registered = id === source.id ? source : getSource(id);
+    if (registered) sources.push(sourceAttributes(registered));
+  }
   const attributes: StreamAttributes = {
     streamId: stream.id,
     epoch,
-    duration: p.duration,
+    duration: plan.duration,
     originalDuration: p.duration,
     startTime,
     video,
     audio,
     renditions,
     subtitles: [],
-    sources: [sourceAttributes(source)],
+    sources,
   };
-  const timeline: TimelinePiece[] = [
-    { index: 0, sourceId: source.id, start: 0, end: p.duration, in: 0, kind: 'main' },
-  ];
-  return { attributes, timeline, interrupts: [] };
+  return {
+    attributes,
+    timeline: plan.pieces,
+    interrupts: buildInterruptInfos(plan, startTime),
+    mutes: plan.mutes,
+  };
 }
