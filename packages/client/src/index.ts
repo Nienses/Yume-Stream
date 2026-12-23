@@ -18,14 +18,24 @@ import {
   type ServerMessage,
   type StreamId,
   type StreamInfo,
+  type SubtitleTrackId,
 } from '@yume-stream/protocol';
 import { AbrController } from './abr.js';
 import { AudioOutput, type AudioDiagnostics } from './audio.js';
+import { FrameCompositor } from './compositor.js';
 import { createRenderer, type FrameRenderer, type RenderBackend } from './renderer.js';
+import { SubtitleController, type SubtitleCueEvent, type SubtitleTrackEvent } from './subtitle-controller.js';
+import type { OctopusOptions } from './subtitle-octopus.js';
+import type { SubtitleCue } from './subtitle-parse.js';
+import type { SubtitleStyle } from './subtitle-render.js';
 import { StreamTransport } from './transport.js';
 
 export type { RenderBackend } from './renderer.js';
 export type { AudioDiagnostics } from './audio.js';
+export type { SubtitleTrackEvent, SubtitleCueEvent } from './subtitle-controller.js';
+export type { OctopusOptions } from './subtitle-octopus.js';
+export type { SubtitleCue } from './subtitle-parse.js';
+export type { SubtitleStyle } from './subtitle-render.js';
 
 export type PlaybackState = 'idle' | 'playing' | 'paused' | 'ended';
 
@@ -135,6 +145,11 @@ export interface YumeStreamOptions {
   token?: string;
   /** Start position on the effective timeline, in seconds. Default 0. */
   startTime?: number;
+  /** Subtitle options: text style for SRT/VTT, SubtitlesOctopus URLs for ASS/SSA. */
+  subtitles?: {
+    style?: SubtitleStyle;
+    octopus?: OctopusOptions;
+  };
 }
 
 /** Snapshot of playback timing, queues and network state, for diagnostics. */
@@ -178,6 +193,12 @@ export interface YumeDiagnostics {
   audio: AudioDiagnostics;
   visibility: DocumentVisibilityState;
   endedReceived: boolean;
+  /** Selected subtitle track, or null when subtitles are off. */
+  subtitleTrack: SubtitleTrackId | null;
+  /** True when the selected subtitle track data is loaded. */
+  subtitleLoaded: boolean;
+  /** Number of cues active at the current position. */
+  activeCues: number;
   lastError: string | null;
 }
 
@@ -193,6 +214,10 @@ export interface YumeEventMap {
   stall: StallEvent;
   /** An interrupt was added or cancelled by a plan change (session or stream). */
   interrupt: InterruptInfo;
+  /** Subtitle track selection or its loaded state changed. */
+  subtitleTrack: SubtitleTrackEvent;
+  /** The active timed text cues changed at the current position. */
+  cue: SubtitleCueEvent;
   ended: undefined;
   error: Error;
 }
@@ -243,6 +268,12 @@ export class YumeStream {
   private readonly output = new AudioOutput();
   private transport: StreamTransport | null = null;
   private renderer: FrameRenderer | null = null;
+  private compositor: FrameCompositor | null = null;
+  private subtitles: SubtitleController | null = null;
+  /** True after the video renderer drew a new frame on the video canvas. */
+  private videoDirty = false;
+  /** True when the subtitle layer must be recomposed (selection or async draw). */
+  private subtitleVisualDirty = false;
 
   private info: StreamInfo | null = null;
   private currentEpoch = 0;
@@ -350,7 +381,32 @@ export class YumeStream {
     if (!('VideoDecoder' in window)) {
       throw new Error('WebCodecs (VideoDecoder) is not available in this browser');
     }
-    this.renderer = await createRenderer(this.options.canvas);
+    const compositor = new FrameCompositor(this.options.canvas);
+    this.compositor = compositor;
+    this.subtitles = new SubtitleController({
+      canvas: compositor.textCanvas,
+      context: compositor.textContext,
+      assCanvas: compositor.assCanvas,
+      style: this.options.subtitles?.style ?? {},
+      ...(this.options.subtitles?.octopus ? { octopus: this.options.subtitles.octopus } : {}),
+      requestTrack: (trackId) => {
+        this.transport?.send({ type: 'requestSubtitle', trackId });
+      },
+      emitTrack: (event) => {
+        this.subtitleVisualDirty = true;
+        this.emit('subtitleTrack', event);
+      },
+      emitCue: (event) => this.emit('cue', event),
+      emitError: (error) => this.emit('error', error),
+      onOverlayDrawn: () => {
+        this.subtitleVisualDirty = true;
+      },
+      getCanvasSize: () => ({
+        width: this.compositor?.videoWidth ?? 0,
+        height: this.compositor?.videoHeight ?? 0,
+      }),
+    });
+    this.renderer = await createRenderer(compositor.videoCanvas);
 
     const transport = new StreamTransport(this.options.url, {
       onMessage: (message) => this.onMessage(message),
@@ -534,6 +590,42 @@ export class YumeStream {
     return this.videoOn;
   }
 
+  /**
+   * Select a subtitle track by ID, or null to turn subtitles off. Sends
+   * `requestSubtitle` on first use and resolves when the track data is loaded.
+   */
+  async setSubtitleTrack(trackId: SubtitleTrackId | null): Promise<void> {
+    if (this.destroyed) throw new Error('Client is destroyed');
+    if (!this.subtitles) throw new Error('Call connect() first');
+    await this.subtitles.selectTrack(trackId);
+  }
+
+  /** Selected subtitle track ID, or null when subtitles are off. */
+  get subtitleTrack(): SubtitleTrackId | null {
+    return this.subtitles?.trackId ?? null;
+  }
+
+  /** True when the selected subtitle track data is loaded. */
+  get subtitleTrackLoaded(): boolean {
+    return this.subtitles?.isLoaded ?? false;
+  }
+
+  /**
+   * Timed text cues of a track on the effective (output) timeline, in
+   * seconds. Uses the selected track when `trackId` is omitted. Loads the
+   * track data on first use. Inserted clips split a cue into two entries.
+   */
+  getSubtitleCues(trackId?: SubtitleTrackId): Promise<SubtitleCue[]> {
+    if (this.destroyed) return Promise.reject(new Error('Client is destroyed'));
+    if (!this.subtitles) return Promise.reject(new Error('Call connect() first'));
+    return this.subtitles.getCues(trackId);
+  }
+
+  /** Cues active at the current position for the selected track. */
+  getActiveCues(): SubtitleCue[] {
+    return this.subtitles?.getActiveCues(this.positionUs) ?? [];
+  }
+
   on<E extends keyof YumeEventMap>(event: E, listener: (payload: YumeEventMap[E]) => void): () => void {
     let set = this.listeners.get(event);
     if (!set) {
@@ -617,6 +709,9 @@ export class YumeStream {
       audio: this.output.diagnostics(),
       visibility: document.visibilityState,
       endedReceived: this.endedReceived,
+      subtitleTrack: this.subtitles?.trackId ?? null,
+      subtitleLoaded: this.subtitles?.isLoaded ?? false,
+      activeCues: this.subtitles?.getActiveCues(posUs).length ?? 0,
       lastError: this.lastErrorText,
     };
   }
@@ -633,8 +728,11 @@ export class YumeStream {
     if (this.videoDecoder && this.videoDecoder.state !== 'closed') this.videoDecoder.close();
     if (this.audioDecoder && this.audioDecoder.state !== 'closed') this.audioDecoder.close();
     this.output.close();
+    this.subtitles?.destroy();
+    this.subtitles = null;
     this.renderer?.destroy();
     this.renderer = null;
+    this.compositor = null;
   }
 
   // ---- Internals ----
@@ -958,6 +1056,9 @@ export class YumeStream {
       case 'interrupt':
         this.emit('interrupt', message.interrupt);
         break;
+      case 'subtitle':
+        this.subtitles?.onSubtitleMessage(message);
+        break;
       case 'end':
         if (message.epoch === this.currentEpoch) {
           this.endedReceived = true;
@@ -976,7 +1077,6 @@ export class YumeStream {
         break;
       }
       default:
-        // subtitle messages arrive in a later step.
         break;
     }
   }
@@ -990,6 +1090,8 @@ export class YumeStream {
     this.info = info;
     this.currentEpoch = info.attributes.epoch;
     this.durationUs = info.attributes.duration * 1_000_000;
+    this.subtitles?.onStreamInfo(info);
+    this.subtitleVisualDirty = true;
 
     this.resetMedia();
     this.seeking = false;
@@ -1038,6 +1140,8 @@ export class YumeStream {
     this.info = info;
     this.currentEpoch = info.attributes.epoch;
     this.durationUs = info.attributes.duration * 1_000_000;
+    this.subtitles?.onStreamInfo(info);
+    this.subtitleVisualDirty = true;
     this.sendProgress();
     this.emit('info', info);
   }
@@ -1558,7 +1662,11 @@ export class YumeStream {
     if (this.destroyed) return;
     this.rafId = requestAnimationFrame(this.frameLoop);
     this.servicePlayback();
-    if (!document.hidden) this.renderAt(this.positionUs);
+    if (!document.hidden) {
+      const posUs = this.positionUs;
+      this.renderAt(posUs);
+      this.presentFrame(posUs);
+    }
   };
 
   /**
@@ -1706,6 +1814,7 @@ export class YumeStream {
       let renderNowMs: number | null = null;
       try {
         this.renderer.render(chosen.frame);
+        this.videoDirty = true;
         renderNowMs = performance.now();
         const previousRenderMs = this.lastRenderMs;
         this.lastRenderMs = renderNowMs;
@@ -1737,6 +1846,34 @@ export class YumeStream {
     const removed = this.frames.splice(0, chosenIndex + 1);
     for (const buffered of removed) {
       if (buffered.frame !== this.renderedFrame?.frame) buffered.frame.close();
+    }
+  }
+
+  /**
+   * Update subtitles for the current position and copy the video and
+   * subtitle layers to the visible canvas when either changed.
+   */
+  private presentFrame(posUs: number): void {
+    const compositor = this.compositor;
+    if (!compositor) return;
+    const sizeChanged = compositor.syncSize();
+    if (compositor.videoWidth === 0 || compositor.videoHeight === 0) {
+      this.videoDirty = false;
+      return;
+    }
+    let overlayChanged = false;
+    if (this.subtitles) {
+      overlayChanged = this.subtitles.updateOverlay(
+        posUs,
+        compositor.videoWidth,
+        compositor.videoHeight,
+      );
+      if (this.subtitles.consumeOctopusDrawn()) this.subtitleVisualDirty = true;
+    }
+    if (this.videoDirty || overlayChanged || sizeChanged || this.subtitleVisualDirty) {
+      compositor.compose(this.subtitles?.overlayKind ?? 'none');
+      this.videoDirty = false;
+      this.subtitleVisualDirty = false;
     }
   }
 
