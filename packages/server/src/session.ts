@@ -187,13 +187,30 @@ export class StreamSession {
       case 'cancelInstruction':
         this.handleCancelInstruction(message.id);
         break;
+      case 'requestSubtitle':
+        this.handleRequestSubtitle(message.trackId);
+        break;
       case 'progress':
         this.handleProgress(message);
         break;
       default:
-        this.sendError('not_implemented', `${message.type} is not available yet`);
+        this.sendError('not_implemented', `${(message as { type?: string }).type ?? 'message'} is not available yet`);
         break;
     }
+  }
+
+  /** Send a subtitle track's full file text to this session on request. */
+  private handleRequestSubtitle(trackId: string): void {
+    if (!this.runtime || !this.source) {
+      this.sendError('not_ready', 'Send hello before requesting subtitles');
+      return;
+    }
+    const track = this.runtime.definition.subtitles.find((entry) => entry.id === trackId);
+    if (!track) {
+      this.sendError('unknown_subtitle', `No subtitle track with id "${trackId}"`);
+      return;
+    }
+    this.send({ type: 'subtitle', trackId: track.id, format: track.format, data: track.data });
   }
 
   private handleHello(message: Extract<ClientMessage, { type: 'hello' }>): void {

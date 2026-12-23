@@ -3,7 +3,9 @@
  * See README.md for the overview.
  */
 
+import { readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
+import { extname, resolve } from 'node:path';
 import type { Duplex } from 'node:stream';
 import type {
   Instruction,
@@ -11,6 +13,7 @@ import type {
   StreamId,
   StreamInfo,
   SourceAttributes,
+  SubtitleFormat,
   VideoInterruptRule,
 } from '@yume-stream/protocol';
 import { probeVideoCodec } from './encoder.js';
@@ -25,6 +28,7 @@ import {
   type RenditionSpec,
   type StreamDefinition,
   type StreamRuntime,
+  type SubtitleTrack,
 } from './stream.js';
 import { acceptWebSocket } from './ws.js';
 
@@ -66,6 +70,21 @@ export interface CreateStreamOptions {
    * source height (1080p / 720p / 480p / 360p steps that fit the source).
    */
   renditions?: RenditionOption[];
+  /** Subtitle tracks for the stream. Files are local paths on the server. */
+  subtitles?: SubtitleTrackOption[];
+}
+
+export interface SubtitleTrackOption {
+  /** Track ID clients use in `requestSubtitle`. Default "sub-1", "sub-2", ... */
+  id?: string;
+  /** Human-readable name shown to clients. */
+  label: string;
+  /** Language code, e.g. "en" or "tr". */
+  language: string;
+  /** Local path to an ASS/SSA, SRT or WebVTT subtitle file. */
+  file: string;
+  /** Format override; by default it comes from the file extension. */
+  format?: SubtitleFormat;
 }
 
 export interface StreamHandle {
@@ -151,6 +170,7 @@ export class YumeServer implements SessionHooks {
 
     const gopSeconds = options.gopSeconds ?? 2;
     const audioBitrate = options.audioBitrate ?? '128k';
+    const subtitles = loadSubtitleTracks(options.subtitles ?? []);
     const renditions = await buildRenditions(options, source, audioBitrate, gopSeconds);
 
     const definition: StreamDefinition = {
@@ -159,6 +179,7 @@ export class YumeServer implements SessionHooks {
       gopSeconds,
       audioBitrate,
       renditions,
+      subtitles,
       ...(options.title !== undefined ? { title: options.title } : {}),
     };
     const runtime: StreamRuntime = {
@@ -320,6 +341,50 @@ export class YumeServer implements SessionHooks {
     session = new StreamSession(conn, this);
     this.sessions.add(session);
   }
+}
+
+const MAX_SUBTITLE_BYTES = 4 * 1024 * 1024;
+
+const SUBTITLE_FORMATS: Record<string, SubtitleFormat> = {
+  '.ass': 'ass',
+  '.ssa': 'ass',
+  '.srt': 'srt',
+  '.vtt': 'vtt',
+};
+
+/** Read and validate the subtitle tracks of a new stream. */
+function loadSubtitleTracks(options: SubtitleTrackOption[]): SubtitleTrack[] {
+  const tracks: SubtitleTrack[] = [];
+  const ids = new Set<string>();
+  for (let i = 0; i < options.length; i++) {
+    const option = options[i]!;
+    const id = option.id ?? `sub-${i + 1}`;
+    if (!id) throw new Error(`Subtitle track ${i} has an empty id`);
+    if (ids.has(id)) throw new Error(`Subtitle track id "${id}" is used more than once`);
+    if (!option.label) throw new Error(`Subtitle track "${id}" needs a label`);
+    if (!option.language) throw new Error(`Subtitle track "${id}" needs a language`);
+    const file = resolve(option.file);
+    const format = option.format ?? SUBTITLE_FORMATS[extname(file).toLowerCase()];
+    if (!format) {
+      throw new Error(`Subtitle track "${id}" has an unknown format; use .ass, .ssa, .srt or .vtt`);
+    }
+    let stats;
+    try {
+      stats = statSync(file);
+    } catch {
+      throw new Error(`Subtitle track "${id}": file "${file}" is not readable`);
+    }
+    if (!stats.isFile()) throw new Error(`Subtitle track "${id}": "${file}" is not a file`);
+    if (stats.size > MAX_SUBTITLE_BYTES) {
+      throw new Error(`Subtitle track "${id}": file is larger than ${MAX_SUBTITLE_BYTES / (1024 * 1024)} MB`);
+    }
+    if (stats.size === 0) throw new Error(`Subtitle track "${id}": file is empty`);
+    const text = readFileSync(file, 'utf8');
+    const data = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+    ids.add(id);
+    tracks.push({ id, label: option.label, language: option.language, format, data });
+  }
+  return tracks;
 }
 
 const DEFAULT_HEIGHTS = [1080, 720, 480, 360];

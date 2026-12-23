@@ -8,6 +8,8 @@ import type {
   SourceAttributes,
   StreamAttributes,
   StreamInfo,
+  SubtitleFormat,
+  SubtitleTrackAttributes,
   VideoInterruptRule,
   VideoTrackAttributes,
 } from '@yume-stream/protocol';
@@ -36,6 +38,15 @@ export interface RenditionSpec {
   codec: string;
 }
 
+export interface SubtitleTrack {
+  id: string;
+  label: string;
+  language: string;
+  format: SubtitleFormat;
+  /** Full track file as UTF-8 text. */
+  data: string;
+}
+
 export interface StreamDefinition {
   id: string;
   mainSourceId: string;
@@ -46,6 +57,8 @@ export interface StreamDefinition {
   audioBitrate: string;
   /** Quality ladder, lowest quality first. */
   renditions: RenditionSpec[];
+  /** Subtitle tracks registered on the stream, in the order given by the owner. */
+  subtitles: SubtitleTrack[];
 }
 
 /** Everything a session needs: the stream definition, its shared media caches and its rules. */
@@ -124,6 +137,12 @@ export function buildStreamInfo(
     const registered = id === source.id ? source : getSource(id);
     if (registered) sources.push(sourceAttributes(registered));
   }
+  const subtitles: SubtitleTrackAttributes[] = stream.subtitles.map((track) => ({
+    id: track.id,
+    label: track.label,
+    language: track.language,
+    format: track.format,
+  }));
   const attributes: StreamAttributes = {
     streamId: stream.id,
     epoch,
@@ -133,7 +152,7 @@ export function buildStreamInfo(
     video,
     audio,
     renditions,
-    subtitles: [],
+    subtitles,
     sources,
   };
   return {
