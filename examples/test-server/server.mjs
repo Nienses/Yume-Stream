@@ -28,7 +28,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { createReadStream, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { connect as connectTcp } from 'node:net';
@@ -107,6 +107,121 @@ if (!existsSync(clipPath)) {
   }
 }
 
+// Sample subtitle tracks used by the test page (SRT, WebVTT and ASS).
+// They use the first seconds so they also work with the auto-created 10 s video.
+const subtitleDir = path.join(root, 'media');
+const sampleSubtitles = {
+  srt: path.join(subtitleDir, 'sub-en.srt'),
+  vtt: path.join(subtitleDir, 'sub-tr.vtt'),
+  ass: path.join(subtitleDir, 'sub-en.ass'),
+};
+if (!existsSync(sampleSubtitles.srt) || !existsSync(sampleSubtitles.vtt) || !existsSync(sampleSubtitles.ass)) {
+  mkdirSync(subtitleDir, { recursive: true });
+  if (!existsSync(sampleSubtitles.srt)) {
+    writeFileSync(
+      sampleSubtitles.srt,
+      [
+        '1',
+        '00:00:00,500 --> 00:00:02,500',
+        'CUE1 EN SRT',
+        '',
+        '2',
+        '00:00:02,500 --> 00:00:04,500',
+        'CUE2 EN SRT two lines',
+        'second line',
+        '',
+        '3',
+        '00:00:04,500 --> 00:00:06,500',
+        'CUE3 İstanbul ğüşiöç',
+        '',
+        '4',
+        '00:00:20,000 --> 00:00:22,000',
+        'CUE4 20 seconds',
+        '',
+        '5',
+        '00:00:30,000 --> 00:00:32,000',
+        'CUE5 30 seconds',
+        '',
+      ].join('\n'),
+    );
+  }
+  if (!existsSync(sampleSubtitles.vtt)) {
+    writeFileSync(
+      sampleSubtitles.vtt,
+      [
+        'WEBVTT',
+        '',
+        'cue1',
+        '00:00:00.500 --> 00:00:02.500',
+        'CUE1 TR VTT',
+        '',
+        'cue2',
+        '00:00:02.500 --> 00:00:04.500',
+        'CUE2 Türkçe WebVTT',
+        'satır iki',
+        '',
+        'cue3',
+        '00:00:04.500 --> 00:00:06.500',
+        'CUE3 ĞÜŞİÖÇ',
+        '',
+        'cue4',
+        '00:00:20.000 --> 00:00:22.000',
+        'CUE4 20 saniye',
+        '',
+      ].join('\n'),
+    );
+  }
+  if (!existsSync(sampleSubtitles.ass)) {
+    writeFileSync(
+      sampleSubtitles.ass,
+      [
+        '[Script Info]',
+        'ScriptType: v4.00+',
+        'PlayResX: 1280',
+        'PlayResY: 720',
+        'WrapStyle: 0',
+        '',
+        '[V4+ Styles]',
+        'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+        'Style: Default,Liberation Sans,56,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,40,40,36,1',
+        '',
+        '[Events]',
+        'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+        'Dialogue: 0,0:00:00.50,0:00:02.50,Default,,0,0,0,,CUE1 ASS',
+        'Dialogue: 0,0:00:02.50,0:00:04.50,Default,,0,0,0,,{\\an8}CUE2 ASS top',
+        'Dialogue: 0,0:00:04.50,0:00:06.50,Default,,0,0,0,,{\\c&H00FFFF&}CUE3 ASS ğüşiöç',
+        'Dialogue: 0,0:00:20.00,0:00:22.00,Default,,0,0,0,,CUE4 ASS 20s',
+        'Dialogue: 0,0:00:30.00,0:00:32.00,Default,,0,0,0,,CUE5 ASS 30s',
+        '',
+      ].join('\n'),
+    );
+  }
+}
+
+// Font file for the ASS sample track. SubtitlesOctopus loads it in its worker.
+const testFontPath = path.join(subtitleDir, 'test-font.ttf');
+if (!existsSync(testFontPath)) {
+  const fontCandidates = [
+    '/usr/share/fonts/liberation/LiberationSans-Regular.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+    '/usr/share/fonts/liberation2/LiberationSans-Regular.ttf',
+    '/usr/share/fonts/noto/NotoSans-Regular.ttf',
+    '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/Library/Fonts/Arial.ttf',
+    '/System/Library/Fonts/Supplemental/Arial.ttf',
+    'C:\\Windows\\Fonts\\arial.ttf',
+  ];
+  for (const candidate of fontCandidates) {
+    if (!existsSync(candidate)) continue;
+    copyFileSync(candidate, testFontPath);
+    break;
+  }
+  if (!existsSync(testFontPath)) {
+    console.warn('No system font found for the ASS sample; using the SubtitlesOctopus fallback font.');
+  }
+}
+
 // ---- Yume-Stream media server ----
 const yume = await createYumeServer({ port, host });
 const source = await yume.addSource('main', mediaPath, { label: 'Test video' });
@@ -122,6 +237,11 @@ await yume.createStream({
     { height: 360, videoBitrate: '900k' },
     { height: 240, videoBitrate: '450k' },
     { height: 180, videoBitrate: '250k' },
+  ],
+  subtitles: [
+    { id: 'en-srt', label: 'English (SRT)', language: 'en', file: sampleSubtitles.srt },
+    { id: 'tr-vtt', label: 'Türkçe (VTT)', language: 'tr', file: sampleSubtitles.vtt },
+    { id: 'en-ass', label: 'English (ASS)', language: 'en', file: sampleSubtitles.ass },
   ],
 });
 console.log(`Source "main": ${source.duration.toFixed(1)}s, ${source.video.width}x${source.video.height} @ ${source.video.frameRate}fps`);
@@ -183,7 +303,22 @@ const MIME = {
   '.json': 'application/json',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
+  '.wasm': 'application/wasm',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.woff2': 'font/woff2',
 };
+
+// SubtitlesOctopus files, served from the libass-wasm dev dependency for the
+// test page's ASS track. Apps that use the client library host these files
+// themselves and pass their URLs in subtitles.octopus.
+const octopusDir = path.join(root, 'node_modules/libass-wasm/dist/js');
+const octopusFiles = new Set([
+  'subtitles-octopus.js',
+  'subtitles-octopus-worker.js',
+  'subtitles-octopus-worker-legacy.js',
+  'subtitles-octopus-worker.wasm',
+]);
 
 // Diagnostic log lines sent by clients (page /diag POST). Kept in memory so
 // the server owner can read them with GET /diag while debugging a device.
@@ -236,6 +371,32 @@ const pageHandler = (req, res) => {
     }
     res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' });
     res.end('Method not allowed');
+    return;
+  }
+  if (urlPath.startsWith('/octopus/')) {
+    const name = urlPath.slice('/octopus/'.length);
+    const filePath = path.join(octopusDir, name);
+    if (!octopusFiles.has(name) || !existsSync(filePath)) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('Not found');
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': MIME[path.extname(filePath)] ?? 'application/octet-stream',
+      'cache-control': 'no-store',
+    });
+    createReadStream(filePath).pipe(res);
+    return;
+  }
+  if (urlPath === '/fonts/test-font.ttf') {
+    const filePath = path.join(root, 'media/test-font.ttf');
+    if (!existsSync(filePath)) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('Not found');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'font/ttf', 'cache-control': 'no-store' });
+    createReadStream(filePath).pipe(res);
     return;
   }
   const relative = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');

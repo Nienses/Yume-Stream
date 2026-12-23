@@ -17,6 +17,7 @@
     "@types/node": "^22.10.0",
     "@webgpu/types": "^0.1.74",
     "esbuild": "^0.28.2",
+    "libass-wasm": "^4.1.0",
     "typescript": "^5.7.3"
   }
 }

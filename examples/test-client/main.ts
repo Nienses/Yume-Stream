@@ -15,6 +15,7 @@ const seekSlider = document.querySelector<HTMLInputElement>('#seek')!;
 const timeLabel = document.querySelector<HTMLSpanElement>('#time')!;
 const volumeSlider = document.querySelector<HTMLInputElement>('#volume')!;
 const qualitySelect = document.querySelector<HTMLSelectElement>('#quality')!;
+const subtitlesSelect = document.querySelector<HTMLSelectElement>('#subtitles')!;
 const rateSelect = document.querySelector<HTMLSelectElement>('#rate')!;
 const videoCheckbox = document.querySelector<HTMLInputElement>('#video-enabled')!;
 const statusLabel = document.querySelector<HTMLParagraphElement>('#status')!;
@@ -154,7 +155,8 @@ function updateStatus(): void {
   const quality = player.quality;
   statusLabel.textContent =
     `state: ${state} · renderer: ${backend} · rendition: ${rendition} · quality: ${quality} · ` +
-    `rate: ${player.playbackRate}x · video: ${player.videoEnabled ? 'on' : 'off'} · stream: demo`;
+    `subtitles: ${player.subtitleTrack ?? 'off'} · rate: ${player.playbackRate}x · ` +
+    `video: ${player.videoEnabled ? 'on' : 'off'} · stream: demo`;
   playButton.textContent = state === 'playing' ? 'Pause' : state === 'ended' ? 'Restart' : 'Play';
 }
 
@@ -163,7 +165,22 @@ function syncQualitySelect(): void {
   qualitySelect.value = quality === 'auto' ? 'auto' : String(quality);
 }
 
-const player = new YumeStream({ url: WS_URL, streamId: 'demo', canvas });
+// Absolute URLs: the SubtitlesOctopus worker loads its WASM and fonts relative to itself.
+const assetBase = location.origin;
+const player = new YumeStream({
+  url: WS_URL,
+  streamId: 'demo',
+  canvas,
+  subtitles: {
+    octopus: {
+      scriptUrl: `${assetBase}/octopus/subtitles-octopus.js`,
+      workerUrl: `${assetBase}/octopus/subtitles-octopus-worker.js`,
+      legacyWorkerUrl: `${assetBase}/octopus/subtitles-octopus-worker-legacy.js`,
+      fallbackFont: `${assetBase}/fonts/test-font.ttf`,
+      fonts: [`${assetBase}/fonts/test-font.ttf`],
+    },
+  },
+});
 
 // Debug hook for the browser console and tests.
 (window as unknown as { __yume?: YumeStream }).__yume = player;
@@ -185,6 +202,14 @@ player.on('info', (info) => {
     qualitySelect.add(new Option(`${r.width}x${r.height} · ${Math.round(r.bitrate / 1000)} kbps`, String(r.index)));
   }
   qualitySelect.value = current === 'auto' ? 'auto' : String(current);
+
+  // Fill the subtitle list from the stream's subtitle tracks.
+  const currentSubtitle = player.subtitleTrack;
+  subtitlesSelect.replaceChildren(new Option('Off', ''));
+  for (const track of a.subtitles) {
+    subtitlesSelect.add(new Option(`${track.label} · ${track.format.toUpperCase()}`, track.id));
+  }
+  subtitlesSelect.value = currentSubtitle ?? '';
   updateStatus();
 });
 
@@ -244,6 +269,16 @@ player.on('interrupt', (i) => {
   log(`interrupt ${i.status} ${i.scope} ${i.instruction.type} id=${i.id}${at}`);
 });
 
+player.on('subtitleTrack', (s) => {
+  log(`subtitle track ${s.trackId ?? 'off'}${s.format ? ` (${s.format})` : ''} loaded=${s.loaded}`);
+  updateStatus();
+});
+
+player.on('cue', (c) => {
+  const text = c.cues.map((cue) => cue.text.replace(/\n/g, ' / ')).join(' | ');
+  log(`cue ${c.trackId ?? '-'} -> ${text || '(none)'}`);
+});
+
 player.on('ended', () => log('stream ended'));
 
 player.on('error', (error) => {
@@ -290,6 +325,15 @@ qualitySelect.addEventListener('change', () => {
     log(`setQuality failed: ${String(err)}`, 'warn');
   }
   updateStatus();
+});
+
+subtitlesSelect.addEventListener('change', () => {
+  const trackId = subtitlesSelect.value || null;
+  log(`subtitle select -> ${trackId ?? 'off'}`);
+  player
+    .setSubtitleTrack(trackId)
+    .then(() => log(`subtitle ready: ${trackId ?? 'off'}`))
+    .catch((err: unknown) => log(`setSubtitleTrack failed: ${String(err)}`, 'error'));
 });
 
 rateSelect.addEventListener('change', () => {
