@@ -249,7 +249,46 @@ export async function* encodeStream(options: EncodeOptions): AsyncGenerator<Enco
     const stderr = collectStderr(proc);
     const reader = new OggOpusReader();
     let configSent = false;
-    let sampleCount = 0;
+    const rawPackets: { data: Uint8Array; samples: number }[] = [];
+
+    // The last Opus packet of a segment holds the segment's final samples and
+    // then encoder padding. The packet only decodes to its full size, so the
+    // padding is cut here, using the Ogg granule position (total PCM samples
+    // including the pre-skip) and the pre-skip from the OpusHead. Without
+    // this, the client would play the padding as silence before the next
+    // segment starts (a short gap at every segment boundary).
+    const pushAudioPackets = () => {
+      const granule = reader.granule;
+      const preSkip = reader.preSkip;
+      if (granule === null) {
+        // No granule seen: send packets unchanged, as on the 20 ms grid.
+        let sampleCount = 0;
+        for (const packet of rawPackets) {
+          const timestampUs = Math.round(startUs + (sampleCount * 1_000_000) / OPUS_SAMPLE_RATE);
+          const durationUs = Math.round((packet.samples * 1_000_000) / OPUS_SAMPLE_RATE);
+          sampleCount += packet.samples;
+          push({ track: 'audio', config: false, keyframe: false, timestampUs, durationUs, payload: packet.data });
+        }
+        return;
+      }
+      const totalSamples = rawPackets.reduce((sum, packet) => sum + packet.samples, 0);
+      const decodedSamples = Math.max(0, totalSamples - preSkip);
+      const contentSamples = Math.min(decodedSamples, Math.max(0, granule - preSkip));
+      let remaining = contentSamples;
+      let nominalSamples = 0;
+      for (let i = 0; i < rawPackets.length; i++) {
+        const packet = rawPackets[i]!;
+        const timestampUs = Math.round(startUs + (nominalSamples * 1_000_000) / OPUS_SAMPLE_RATE);
+        nominalSamples += packet.samples;
+        // The decoder drops pre-skip samples from the first packet.
+        const outputSamples = i === 0 ? Math.max(0, packet.samples - preSkip) : packet.samples;
+        const take = Math.min(outputSamples, remaining);
+        if (take <= 0) continue;
+        remaining -= take;
+        const durationUs = Math.round((take * 1_000_000) / OPUS_SAMPLE_RATE);
+        push({ track: 'audio', config: false, keyframe: false, timestampUs, durationUs, payload: packet.data });
+      }
+    };
 
     proc.stdout.on('data', (chunk: Buffer) => {
       let packets;
@@ -270,16 +309,15 @@ export async function* encodeStream(options: EncodeOptions): AsyncGenerator<Enco
           payload: reader.description,
         });
       }
-      for (const packet of packets) {
-        const timestampUs = Math.round(startUs + (sampleCount * 1_000_000) / OPUS_SAMPLE_RATE);
-        const durationUs = Math.round((packet.samples * 1_000_000) / OPUS_SAMPLE_RATE);
-        sampleCount += packet.samples;
-        push({ track: 'audio', config: false, keyframe: false, timestampUs, durationUs, payload: packet.data });
-      }
+      for (const packet of packets) rawPackets.push(packet);
     });
     proc.on('error', (err) => fail(`Can not start ffmpeg: ${err.message}`));
     proc.on('close', (code) => {
-      if (code !== 0 && !finished) fail(`ffmpeg audio failed (code ${code}): ${stderr()}`);
+      if (code !== 0 && !finished) {
+        fail(`ffmpeg audio failed (code ${code}): ${stderr()}`);
+        return;
+      }
+      if (!finished) pushAudioPackets();
       finishProducer();
     });
   }

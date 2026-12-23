@@ -174,7 +174,6 @@ async function encodeAudioSegment(options: {
 }): Promise<AudioSegment> {
   const startSeconds = options.startMs / 1000;
   const durationSeconds = (options.endMs - options.startMs) / 1000;
-  const endUs = options.endMs * 1000;
   const generator = encodeStream({
     filePath: options.filePath,
     startTime: startSeconds,
@@ -195,7 +194,10 @@ async function encodeAudioSegment(options: {
       if (!config) config = packet.payload;
       continue;
     }
-    if (packet.timestampUs < endUs) packets.push(packet);
+    // Every packet the encoder yields belongs to this segment. The last
+    // packet can start at endUs on the nominal grid while it holds the
+    // segment's final samples (its padding is already cut in the encoder).
+    if (packet.payload.byteLength > 0) packets.push(packet);
   }
   if (!config) throw new Error('Audio segment has no OpusHead configuration');
   return { config, packets };

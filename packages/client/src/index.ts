@@ -204,7 +204,7 @@ interface EncodedVideoPacket {
 }
 
 type AudioItem =
-  | { kind: 'config'; description: Uint8Array }
+  | { kind: 'config'; description: Uint8Array; timestampUs: number }
   | { kind: 'packet'; data: Uint8Array; timestampUs: number; durationUs: number }
   | { kind: 'end' };
 
@@ -927,7 +927,11 @@ export class YumeStream {
       if (mediaEndUs > this.mediaEndUs.audio) this.mediaEndUs.audio = mediaEndUs;
       if (isConfig) {
         this.lastAudioConfigMs = nowMs;
-        this.enqueueAudio({ kind: 'config', description: new Uint8Array(payload) });
+        this.enqueueAudio({
+          kind: 'config',
+          description: new Uint8Array(payload),
+          timestampUs: header.timestampUs,
+        });
       } else {
         this.lastAudioPacketMs = nowMs;
         this.enqueueAudio({
@@ -1057,7 +1061,7 @@ export class YumeStream {
         if (this.destroyed || this.audioWorkerToken !== token) return;
         const item = this.audioQueue.shift()!;
         if (item.kind === 'config') {
-          await this.configureAudio(item.description, token);
+          await this.configureAudio(item.description, item.timestampUs, token);
         } else if (item.kind === 'packet') {
           this.decodeAudio(item.data, item.timestampUs, item.durationUs);
         } else {
@@ -1069,7 +1073,11 @@ export class YumeStream {
     }
   }
 
-  private async configureAudio(opusHead: Uint8Array, token: number): Promise<void> {
+  private async configureAudio(
+    opusHead: Uint8Array,
+    timestampUs: number,
+    token: number,
+  ): Promise<void> {
     if (!this.info) return;
     if (!this.audioDecoder) {
       this.audioDecoder = new AudioDecoder({
@@ -1092,6 +1100,10 @@ export class YumeStream {
         return;
       }
       if (this.destroyed || this.audioWorkerToken !== token) return;
+      // The previous segment's last Opus packet decodes with padding after
+      // the segment end. Cut it at the new segment's start so no silence
+      // plays at the boundary.
+      this.output.trimAfter(timestampUs);
     }
     try {
       if (decoder.state === 'configured') decoder.reset();
@@ -1403,7 +1415,11 @@ export class YumeStream {
       // A reset or seek cancelled the flush; the next epoch sends its own end.
       return;
     }
-    if (!this.destroyed && this.audioWorkerToken === token) this.output.markEndOfStream();
+    if (!this.destroyed && this.audioWorkerToken === token) {
+      // Remove the padding after the last packet of the final segment.
+      if (this.durationUs > 0) this.output.trimAfter(this.durationUs);
+      this.output.markEndOfStream();
+    }
   }
 
   private trimExpiredFrames(posUs: number): void {

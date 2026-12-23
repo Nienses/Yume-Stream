@@ -261,6 +261,59 @@ export class AudioOutput {
     else this.scheduleStretch(ctx, gain, anchor);
   }
 
+  /**
+   * Cut queued decoded audio at `mediaUs`: drop chunks that start at or after
+   * it and trim a chunk that crosses it. A segment's last Opus packet
+   * decodes with padding after the segment end; this removes the padding at
+   * the next segment's start (and at the stream end).
+   */
+  trimAfter(mediaUs: number): void {
+    let fedChanged = false;
+    const markFed = (chunk: AudioChunk): void => {
+      if (chunk.stretchFed) fedChanged = true;
+    };
+    for (let i = this.chunks.length - 1; i >= 0; i--) {
+      const chunk = this.chunks[i]!;
+      if (chunk.tsUs >= mediaUs) {
+        markFed(chunk);
+        this.stopChunkSource(chunk);
+        this.chunks.splice(i, 1);
+        continue;
+      }
+      const endUs = chunk.tsUs + Math.round((chunk.frames * 1_000_000) / chunk.sampleRate);
+      if (endUs <= mediaUs) continue;
+      const frames = Math.floor(((mediaUs - chunk.tsUs) * chunk.sampleRate) / 1_000_000);
+      if (frames <= 0) {
+        markFed(chunk);
+        this.stopChunkSource(chunk);
+        this.chunks.splice(i, 1);
+        continue;
+      }
+      if (frames >= chunk.frames) continue;
+      markFed(chunk);
+      this.stopChunkSource(chunk);
+      chunk.planes = chunk.planes.map((plane) => plane.subarray(0, frames));
+      chunk.frames = frames;
+      chunk.durUs = Math.round((frames * 1_000_000) / chunk.sampleRate);
+      chunk.buffer = null;
+      chunk.stretchFed = false;
+    }
+    // A trimmed chunk was already fed to the stretcher (late config): re-anchor
+    // just ahead of the current position so the stretcher rebuilds without
+    // the padding. The normal path trims before the chunk reaches the feed
+    // window, so this does not run during smooth playback.
+    if (fedChanged && this.stretcher && this.ctx && this.anchor) {
+      const positionUs = this.clockUs() ?? this.anchor.mediaUs;
+      this.stopSources();
+      this.anchor = {
+        mediaUs: positionUs,
+        ctxTime: this.ctx.currentTime + RESTART_LEAD_S,
+        rate: this.rate,
+      };
+      this.prepareForAnchor();
+    }
+  }
+
   // ---- Direct playback (rate 1) ----
 
   private scheduleDirect(ctx: AudioContext, gain: GainNode, anchor: ClockAnchor): void {
@@ -324,15 +377,26 @@ export class AudioOutput {
       this.stretchBlocksPlayed = 0;
     }
 
-    this.feedStretcher(stretcher);
-    if (this.endOfStream && !stretcher.isFinished) stretcher.markEnd();
-    this.pruneStretchChunks(ctx, anchor);
-
     const sr = stretcher.sampleRate;
     const hop = stretcher.hop;
     const blockDurS = hop / sr;
     const nowS = ctx.currentTime;
     const anchorCtx = anchor.ctxTime;
+
+    // Feed only a little ahead of the clock: segment tails are trimmed when
+    // the next audio config arrives, which is well before the feed reaches
+    // them (the server sends about 12 s ahead while playing).
+    const posUs = anchor.mediaUs + Math.max(0, nowS - anchorCtx) * anchor.rate * 1_000_000;
+    const feedAheadUs = (AUDIO_LOOKAHEAD_S * Math.max(1, anchor.rate) + 0.3) * 1_000_000;
+    this.feedStretcher(stretcher, posUs + feedAheadUs);
+    if (
+      this.endOfStream &&
+      !stretcher.isFinished &&
+      this.chunks.every((chunk) => chunk.stretchFed)
+    ) {
+      stretcher.markEnd();
+    }
+    this.pruneStretchChunks(ctx, anchor);
 
     for (;;) {
       const blockStartS = anchorCtx + (this.stretchBlocksPlayed * hop) / sr;
@@ -360,10 +424,11 @@ export class AudioOutput {
     }
   }
 
-  /** Copy newly decoded chunks into the stretcher input, aligned to the anchor. */
-  private feedStretcher(stretcher: WsolaStretcher): void {
+  /** Copy newly decoded chunks up to `horizonUs` into the stretcher input, aligned to the anchor. */
+  private feedStretcher(stretcher: WsolaStretcher, horizonUs: number): void {
     for (const chunk of this.chunks) {
       if (chunk.stretchFed) continue;
+      if (chunk.tsUs > horizonUs) break;
       const sr = chunk.sampleRate;
       const startUs = chunk.tsUs;
       const endUs = startUs + Math.round((chunk.frames * 1_000_000) / sr);

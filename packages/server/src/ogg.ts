@@ -42,9 +42,26 @@ export class OggOpusReader {
   private packetOpen = false;
   private headerCount = 0;
   private opusHead: Uint8Array | null = null;
+  private lastGranule: number | null = null;
 
   get description(): Uint8Array | null {
     return this.opusHead;
+  }
+
+  /**
+   * Granule position of the last page seen so far: total PCM samples in the
+   * stream including the pre-skip. Null until a page with a valid granule
+   * arrives (the OpusHead page has granule 0).
+   */
+  get granule(): number | null {
+    return this.lastGranule;
+  }
+
+  /** Pre-skip samples from the OpusHead (decoder delay at the stream start). */
+  get preSkip(): number {
+    const head = this.opusHead;
+    if (!head || head.length < 12) return 0;
+    return head[10]! | (head[11]! << 8);
   }
 
   push(chunk: Uint8Array): OggOpusPacket[] {
@@ -62,6 +79,10 @@ export class OggOpusReader {
       for (let i = 0; i < segments; i++) bodyLength += this.buffer[27 + i]!;
       const pageLength = 27 + segments + bodyLength;
       if (this.buffer.length < pageLength) break;
+
+      // Granule position: -1 (all bits set) means no packet finishes on the page.
+      const granule = this.buffer.readBigInt64LE(6);
+      if (granule >= 0n) this.lastGranule = Number(granule);
 
       const continuation = (this.buffer[5]! & 0x01) !== 0;
       if (!continuation) {
