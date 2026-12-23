@@ -15,11 +15,9 @@ An open-source, interruptable media streaming library with a Node.js server and 
 
 ## Why?
 
-HLS and DASH play a fixed manifest: a playlist of segments that is cut
-before playback starts. To change the stream, you make a new playlist and
-usually reload or restart the player.
-
-Yume-Stream builds the stream live from a timeline plan:
+HLS and DASH are designed around a fixed manifest. Live changes are
+possible, but they need extra infrastructure. In Yume-Stream, the timeline
+plan and interrupts are the core model:
 
 - **Interrupts while playing.** Add, replace or mute parts of the stream
   (mute, insert, cut) without a reload or a restart.
