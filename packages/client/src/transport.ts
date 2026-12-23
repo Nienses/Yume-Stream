@@ -63,6 +63,16 @@ export class StreamTransport {
     }
   }
 
+  /** WebSocket readyState (0 connecting, 1 open, ...), or null before connect / after close. */
+  get readyState(): number | null {
+    return this.ws ? this.ws.readyState : null;
+  }
+
+  /** Bytes waiting in the browser send buffer. */
+  get bufferedAmount(): number {
+    return this.ws?.bufferedAmount ?? 0;
+  }
+
   close(): void {
     if (this.ws) {
       this.ws.onclose = null;

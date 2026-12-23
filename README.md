@@ -83,11 +83,14 @@ built in the next steps listed under [Roadmap](#roadmap).
   segment boundaries clean (no click or drop at the 2 s grid).
 - A rendition switch does not bump the epoch and does not restart audio: the
   server restarts only the video cursor at the client's position with the new
-  rendition and sends a fresh video config packet (avcC). The client switches
-  its video decoder at that packet.
+  rendition and sends a fresh video config packet (avcC). The client drops
+  the old-rendition packets on that config, switches its video decoder and
+  holds playback until the new rendition has enough buffer.
 - Flow control: the client sends its playhead with `progress`. The server
-  sends media only 4 s ahead of the playhead while playing (1.5 s while
+  sends media only 12 s ahead of the playhead while playing (1.5 s while
   paused). Without `progress` messages the server sends without a lead limit.
+  The 12 s lead lets the client fill its start/resume buffer while it holds
+  the clock.
 - A track (audio or video) can be **muted, replaced or extended** on a
   buffer (ring-buffer style) without stopping the stream or restarting it.
 - Stream attributes (duration, quality list, tracks, timeline pieces and
@@ -157,6 +160,35 @@ old epoch and continues with the new plan at once.
   playhead): it steps down one rendition when the lead is under 1.2 s and
   probes one step up after 6 s with a lead of 3 s or more. The probe hold
   time doubles after each step down (up to 30 s).
+- **Quality switch signal:** `on('qualitySwitch', ...)` reports a rendition
+  switch with `phase` (`pending`, `applying`, `waiting`, `done`, `cancelled`),
+  the `from` and target `rendition`, `auto`, and `gapMs` on `done` (time
+  between the last old frame and the first new frame). `active` is true only
+  in `waiting`: the old frames are used up and no new frame has been on
+  screen for about 100 ms. Shorter gaps are frame jitter and only appear in
+  `gapMs`. A developer can show a spinner while `active` is true;
+  `qualitySwitching` is true from request until `done` (or `cancelled`).
+- **Stall signal:** `on('stall', ...)` reports any stopped picture, not only
+  quality switches. `active` is true when the stall starts (buffer gate, no
+  frame rendered for about 100 ms while playing, or a rendition switch) and
+  false when playback runs again after the buffer is ready; `reason` is
+  `buffering` (start, seek or resume wait for the buffer), `quality-switch`,
+  `network` (packets missing or late, with the playback rate in `detail`),
+  `decode`, or `unknown`. The event carries `detail`, `position`,
+  `playbackRate`, and `gapMs` on the end event. The `stalled` getter returns
+  the active stall or null. The test page spinner is driven by this event and
+  shows the reason.
+- **Buffer gate:** the player starts or resumes video (start, seek, quality
+  switch, recovery from a stall) only when 10 s of media (or the rest of the
+  stream) is buffered ahead of the playhead and the frame at the playhead is
+  decoded. Until then it is in a `buffering` stall: audio is paused and the
+  progress position is held at the same point. The client keeps the received
+  packets encoded in memory and decodes only about 2 s ahead of the playhead,
+  so a 10 s network buffer does not become a 10 s buffer of decoded frames.
+- **Stall holds the clock:** when a stall starts for any reason, the player
+  freezes the playback clock at the stall position: audio stops and the
+  progress position does not move, so video never skips ahead to catch up.
+  Playback continues from the same point when the buffer is ready again.
 - **Playback rate:** `setPlaybackRate(0.25 .. 4)`. Video and audio follow the
   rate. The audio pitch stays the same: rates other than 1x go through a
   built-in WSOLA time stretcher (`stretch.ts`), while 1x plays the decoded
@@ -170,7 +202,7 @@ old epoch and continues with the new plan at once.
 - **Video on/off:** `setVideoEnabled(false)` ignores video packets and frees
   decoded frames; audio keeps playing. Turning video on again asks the server
   to restart video from the current position, so decoding starts from a
-  keyframe at once.
+  keyframe at once, and waits for the video buffer like any other start.
 - **Stream info:** the server sends the stream info unchanged. The client
   shows past, active and planned interrupts only if the developer asks.
 - **Controls:** volume/mute, playback rate, pause/resume, seek, rendition

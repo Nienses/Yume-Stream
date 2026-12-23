@@ -43,8 +43,12 @@ export interface SessionHooks {
 }
 
 const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
-/** How far ahead of the playhead media is sent while playing, in seconds. */
-const PLAYING_LEAD_S = 4;
+/**
+ * How far ahead of the playhead media is sent while playing, in seconds.
+ * Must be larger than the client's start/resume buffer goal (10 s), so the
+ * client can fill its buffer while it holds the clock.
+ */
+const PLAYING_LEAD_S = 12;
 /** How far ahead of the playhead media is sent while paused or idle, in seconds. */
 const PAUSED_LEAD_S = 1.5;
 /** Opus packet duration on the timeline grid, in milliseconds. */
@@ -70,7 +74,6 @@ export class StreamSession {
   private pendingSwitch: PendingSwitch | null = null;
   /** Rendition picked by the client; new epochs start with it. Null = server default (highest). */
   private selectedRendition: number | null = null;
-  private wakePump: (() => void) | null = null;
   /** Next video frame time that the pump has not sent yet, in seconds. */
   private videoCursorTime = 0;
   /** Client playback position from `progress`, in microseconds. */
@@ -97,7 +100,6 @@ export class StreamSession {
     if (this.closed) return;
     this.closed = true;
     this.pumpToken++;
-    this.notifyPump();
     this.conn.close();
   }
 
@@ -163,7 +165,6 @@ export class StreamSession {
     if (!runtime || !source || this.closed) return;
 
     this.pumpToken++;
-    this.notifyPump();
     this.pendingSwitch = null;
     this.playheadUs = Math.round(startTime * 1_000_000);
     this.playheadPaused = true;
@@ -200,7 +201,6 @@ export class StreamSession {
         : fallback;
     this.selectedRendition = index;
     this.pendingSwitch = { rendition: index, time };
-    this.notifyPump();
   }
 
   private handleProgress(message: ProgressMessage): void {
@@ -235,123 +235,147 @@ export class StreamSession {
       Math.min(totalFrames, Math.max(0, Math.floor(Math.min(Math.max(0, time), maxTime) * fps + 1e-6)));
 
     let rendition = initialRendition;
-    /** Rendition for which a video config packet was sent in this pump run. */
+    /** Rendition for which a video config packet was sent in this run. */
     let sentRendition = -1;
     let videoFrame = clampFrame(startTime);
-    let audioMs = Math.min(durationMs, Math.max(0, Math.floor((startTime * 1000) / AUDIO_STEP_MS) * AUDIO_STEP_MS));
-    let endSent = false;
+    let failed = false;
+    const isAlive = () => alive() && !failed;
 
-    try {
-      for (;;) {
-        if (!alive()) return;
+    // Audio and video are sent by two loops at the same time. When one track
+    // waits for its send window, the other track still makes progress. So a
+    // full audio window never holds video back.
+    const sendAudio = async (): Promise<void> => {
+      if (!hasAudio) return;
+      let audioMs = Math.min(
+        durationMs,
+        Math.max(0, Math.floor((startTime * 1000) / AUDIO_STEP_MS) * AUDIO_STEP_MS),
+      );
+      while (isAlive() && audioMs < durationMs) {
+        const endMs = Math.min((Math.floor(audioMs / gopMs) + 1) * gopMs, durationMs);
+        const segment = await cache.getAudio(audioMs, endMs);
+        if (!isAlive()) return;
+        // Each segment is an independent Opus stream with its own OpusHead
+        // and pre-skip. Send the config before every segment so the client
+        // can flush and reconfigure its decoder at the segment start.
+        await this.waitForSendWindow(audioMs * 1000, isAlive);
+        if (!isAlive()) return;
+        this.sendPacket(
+          {
+            track: 'audio',
+            config: true,
+            keyframe: false,
+            timestampUs: audioMs * 1000,
+            durationUs: 0,
+            payload: segment.config,
+          },
+          epoch,
+          initialRendition,
+        );
+        for (const packet of segment.packets) {
+          await this.waitForSendWindow(packet.timestampUs + packet.durationUs, isAlive);
+          if (!isAlive()) return;
+          this.sendPacket(packet, epoch, initialRendition);
+        }
+        audioMs = endMs;
+        // Let queued control messages (progress, seek, switch) run between
+        // segments: cached segments resolve as microtasks and would otherwise
+        // starve socket events.
+        await sleep(0);
+      }
+    };
 
-        // Apply a pending rendition switch when the video cursor reached it.
+    const sendVideo = async (): Promise<void> => {
+      while (isAlive() && videoFrame < totalFrames) {
+        // Apply a pending rendition switch. Start the new rendition at the
+        // playhead (or at the next unsent frame while playing), not at the
+        // time the client asked: by now playback has moved on, and starting
+        // behind the playhead makes the client drop the new frames as late.
         if (this.pendingSwitch) {
-          const swFrame = clampFrame(this.pendingSwitch.time);
-          if (swFrame <= videoFrame) {
+          const requestedFrame = clampFrame(this.pendingSwitch.time);
+          // Without progress messages wait until the cursor reaches the
+          // requested time, like the plain timeline walk did.
+          if (this.progressKnown || requestedFrame <= videoFrame) {
             rendition = this.pendingSwitch.rendition;
-            videoFrame = swFrame;
             sentRendition = -1; // send a fresh avcC at the switch point
             this.pendingSwitch = null;
-            endSent = false;
+            if (this.progressKnown) {
+              // Restart the video cursor at the playhead of the switch: the
+              // client holds its clock there until the new rendition is
+              // buffered, and it drops the old-rendition packets sent ahead
+              // when the new video config arrives.
+              const playheadFrame = clampFrame(this.playheadUs / 1_000_000);
+              videoFrame = Math.min(totalFrames, Math.max(0, playheadFrame));
+            } else {
+              videoFrame = Math.min(videoFrame, requestedFrame);
+            }
+            this.videoCursorTime = videoFrame / fps;
           }
         }
 
-        const videoDone = videoFrame >= totalFrames;
-        const audioDone = !hasAudio || audioMs >= durationMs;
-        if (videoDone && audioDone) {
-          if (!endSent) {
-            endSent = true;
-            this.send({ type: 'end', epoch });
+        // If the video cursor fell behind the playhead (slow encode, network
+        // or a late switch), skip the late frames. The next segment starts
+        // with an IDR frame, so decoding resumes at the playhead at once.
+        if (this.progressKnown) {
+          const playheadFrame = clampFrame(this.playheadUs / 1_000_000);
+          if (videoFrame < playheadFrame) {
+            videoFrame = playheadFrame;
+            this.videoCursorTime = videoFrame / fps;
           }
-          await this.waitForWake();
-          continue;
         }
+        if (videoFrame >= totalFrames) return;
 
-        // ---- Audio (shared by all renditions) ----
-        if (!audioDone) {
-          const endMs = Math.min((Math.floor(audioMs / gopMs) + 1) * gopMs, durationMs);
-          const segment = await cache.getAudio(audioMs, endMs);
-          if (!alive()) return;
-          // Each segment is an independent Opus stream with its own OpusHead
-          // and pre-skip. Send the config before every segment so the client
-          // can flush and reconfigure its decoder at the segment start.
-          await this.waitForSendWindow(audioMs * 1000, alive);
-          if (!alive()) return;
+        const endFrame = Math.min((Math.floor(videoFrame / gopFrames) + 1) * gopFrames, totalFrames);
+        const segment = await cache.getVideo(rendition, videoFrame, endFrame);
+        if (!isAlive()) return;
+        const startUs = Math.round((videoFrame * 1_000_000) / fps);
+        if (sentRendition !== rendition) {
+          sentRendition = rendition;
+          await this.waitForSendWindow(startUs, isAlive);
+          if (!isAlive()) return;
           this.sendPacket(
             {
-              track: 'audio',
+              track: 'video',
               config: true,
               keyframe: false,
-              timestampUs: audioMs * 1000,
+              timestampUs: startUs,
               durationUs: 0,
               payload: segment.config,
             },
             epoch,
             rendition,
           );
-          for (const packet of segment.packets) {
-            await this.waitForSendWindow(packet.timestampUs + packet.durationUs, alive);
-            if (!alive()) return;
-            this.sendPacket(packet, epoch, rendition);
-          }
-          audioMs = endMs;
         }
-
-        if (!alive()) return;
-
-        // ---- Video (from the current rendition) ----
-        if (videoFrame < totalFrames) {
-          let endFrame = Math.min((Math.floor(videoFrame / gopFrames) + 1) * gopFrames, totalFrames);
-          // Stop in front of a planned switch that falls inside this segment.
+        // Stop early when a rendition switch arrives while packets are still
+        // waiting for the send window, so the switch starts at once.
+        let segmentSent = true;
+        for (const packet of segment.packets) {
+          await this.waitForSendWindow(
+            packet.timestampUs + packet.durationUs,
+            () => isAlive() && this.pendingSwitch === null,
+          );
+          if (!isAlive()) return;
           if (this.pendingSwitch) {
-            const swFrame = clampFrame(this.pendingSwitch.time);
-            if (swFrame > videoFrame && swFrame < endFrame) endFrame = swFrame;
+            segmentSent = false;
+            break;
           }
-          const segment = await cache.getVideo(rendition, videoFrame, endFrame);
-          if (!alive()) return;
-          const startUs = Math.round((videoFrame * 1_000_000) / fps);
-          if (sentRendition !== rendition) {
-            sentRendition = rendition;
-            await this.waitForSendWindow(startUs, alive);
-            if (!alive()) return;
-            this.sendPacket(
-              {
-                track: 'video',
-                config: true,
-                keyframe: false,
-                timestampUs: startUs,
-                durationUs: 0,
-                payload: segment.config,
-              },
-              epoch,
-              rendition,
-            );
-          }
-          for (const packet of segment.packets) {
-            await this.waitForSendWindow(packet.timestampUs + packet.durationUs, alive);
-            if (!alive()) return;
-            this.sendPacket(packet, epoch, rendition);
-          }
-          videoFrame = endFrame;
-          this.videoCursorTime = endFrame / fps;
+          this.sendPacket(packet, epoch, rendition);
         }
+        if (!segmentSent) continue;
+        videoFrame = endFrame;
+        this.videoCursorTime = endFrame / fps;
+        // Give queued control messages a turn between segments.
+        await sleep(0);
       }
+    };
+
+    try {
+      await Promise.all([sendAudio(), sendVideo()]);
+      if (!isAlive()) return;
+      this.send({ type: 'end', epoch });
     } catch (err) {
+      failed = true;
       if (alive()) this.sendError('encode_failed', (err as Error).message);
     }
-  }
-
-  private waitForWake(): Promise<void> {
-    return new Promise<void>((resolve) => {
-      this.wakePump = resolve;
-    });
-  }
-
-  private notifyPump(): void {
-    const wake = this.wakePump;
-    this.wakePump = null;
-    wake?.();
   }
 
   /**

@@ -17,11 +17,12 @@ import {
   type StreamInfo,
 } from '@yume-stream/protocol';
 import { AbrController } from './abr.js';
-import { AudioOutput } from './audio.js';
+import { AudioOutput, type AudioDiagnostics } from './audio.js';
 import { createRenderer, type FrameRenderer, type RenderBackend } from './renderer.js';
 import { StreamTransport } from './transport.js';
 
 export type { RenderBackend } from './renderer.js';
+export type { AudioDiagnostics } from './audio.js';
 
 export type PlaybackState = 'idle' | 'playing' | 'paused' | 'ended';
 
@@ -37,12 +38,64 @@ export interface QualityEvent {
   auto: boolean;
 }
 
+/** Steps of a rendition switch. */
+export type QualitySwitchPhase = 'pending' | 'applying' | 'waiting' | 'done' | 'cancelled';
+
+/** Payload of the `qualitySwitch` event: a rendition switch is starting or ending. */
+export interface QualitySwitchEvent {
+  /** Rendition that the switch goes to. */
+  rendition: number;
+  /** Rendition that was active before the switch, or null before the first config. */
+  from: number | null;
+  /** True when the switch came from ABR, false for a manual choice. */
+  auto: boolean;
+  /**
+   * True only during the visible hiccup (`waiting`): the old frames are used
+   * up, no frame of the new rendition has been on screen for about 100 ms,
+   * and the first new frame has not been rendered yet. A spinner can be shown
+   * while this is true.
+   */
+  active: boolean;
+  phase: QualitySwitchPhase;
+  /** For a finished switch: time between the last old frame and the first new frame, in ms. */
+  gapMs?: number;
+}
+
+/** Why the picture is not advancing. */
+export type StallReason = 'buffering' | 'quality-switch' | 'network' | 'decode' | 'unknown';
+
+/** Payload of the `stall` event: the picture stopped or started moving again. */
+export interface StallEvent {
+  /** True when the stall starts, false when playback runs again. */
+  active: boolean;
+  reason: StallReason;
+  /** Human-readable cause with numbers, e.g. the lead and the playback rate. */
+  detail: string;
+  /** Playback position when the stall started or ended, in seconds. */
+  position: number;
+  playbackRate: number;
+  /** For the end event: time since the last rendered frame, in ms. */
+  gapMs?: number;
+}
+
 /** How often ABR checks the media lead, in milliseconds. */
 const ABR_CHECK_INTERVAL_MS = 500;
 /** How often the playhead is sent to the server, in milliseconds. */
 const PROGRESS_INTERVAL_MS = 500;
 /** How often the playback service runs from the ticker worker, in milliseconds. */
 const TICK_INTERVAL_MS = 50;
+/** A gap without a rendered frame shorter than this is only frame jitter, not a visible stall. */
+const STALL_THRESHOLD_MS = 100;
+/** Media buffered ahead of the playhead before video starts or resumes, in microseconds. */
+const BUFFER_AHEAD_US = 10_000_000;
+/** Accepted shortfall against the buffer goal (packet and duration rounding), in microseconds. */
+const BUFFER_SLACK_US = 100_000;
+/** How far ahead of the playhead video packets are decoded, in microseconds. */
+const DECODE_AHEAD_US = 2_000_000;
+/** Maximum video chunks in the decoder queue before new packets wait in the packet queue. */
+const MAX_DECODE_QUEUE = 16;
+/** Time after a hold starts before ABR may step down while buffering, in milliseconds. */
+const ABR_HOLD_GRACE_MS = 2500;
 /** Playback rate limits. */
 const MIN_RATE = 0.25;
 const MAX_RATE = 4;
@@ -79,12 +132,60 @@ export interface YumeStreamOptions {
   startTime?: number;
 }
 
+/** Snapshot of playback timing, queues and network state, for diagnostics. */
+export interface YumeDiagnostics {
+  /** Milliseconds since page load (performance.now()). */
+  nowMs: number;
+  state: PlaybackState;
+  positionUs: number;
+  durationUs: number;
+  epoch: number;
+  quality: QualityChoice;
+  activeRendition: number | null;
+  targetRendition: number | null;
+  videoEnabled: boolean;
+  rate: number;
+  videoConfigured: boolean;
+  audioConfigured: boolean;
+  framesBuffered: number;
+  videoDecodeQueue: number;
+  audioDecodeQueue: number;
+  /** Audio items waiting in the client queue (config/packet/end). */
+  audioQueue: number;
+  audioProcessing: boolean;
+  /** True while a stall holds the clock, audio and position (waiting for buffer). */
+  buffering: boolean;
+  /** Encoded video packets received but not decoded yet. */
+  videoPacketsQueued: number;
+  /** Received video ahead of the playhead for the current rendition, in microseconds. */
+  renditionLeadUs: number | null;
+  /** Received media ahead of the playhead, per track, in microseconds. */
+  mediaEndLeadUs: { video: number | null; audio: number | null };
+  lastVideoPacketAgeMs: number | null;
+  lastVideoKeyframeAgeMs: number | null;
+  lastAudioPacketAgeMs: number | null;
+  lastAudioConfigAgeMs: number | null;
+  lastVideoFrameAgeMs: number | null;
+  lastAudioDataAgeMs: number | null;
+  lastRenderAgeMs: number | null;
+  wsReadyState: number | null;
+  wsBufferedAmount: number;
+  audio: AudioDiagnostics;
+  visibility: DocumentVisibilityState;
+  endedReceived: boolean;
+  lastError: string | null;
+}
+
 export interface YumeEventMap {
   /** Full stream state: sent on connect and after every plan change (new epoch). */
   info: StreamInfo;
   state: PlaybackState;
   /** The rendition in use changed (manual choice, ABR or server default). */
   quality: QualityEvent;
+  /** A rendition switch started, reached the decoder or ended (use `active` for a spinner). */
+  qualitySwitch: QualitySwitchEvent;
+  /** The picture stopped advancing or started again (any cause: quality switch, network, decode). */
+  stall: StallEvent;
   ended: undefined;
   error: Error;
 }
@@ -93,6 +194,13 @@ interface BufferedFrame {
   frame: VideoFrame;
   tsUs: number;
   durUs: number;
+}
+
+interface EncodedVideoPacket {
+  data: Uint8Array;
+  timestampUs: number;
+  durationUs: number;
+  keyframe: boolean;
 }
 
 type AudioItem =
@@ -128,6 +236,10 @@ export class YumeStream {
   private audioProcessing = false;
   private audioWorkerToken = 0;
   private frames: BufferedFrame[] = [];
+  /** Received video packets, decoded only up to DECODE_AHEAD_US ahead of the playhead. */
+  private videoPackets: EncodedVideoPacket[] = [];
+  /** Media end of the video packets received for the current rendition, in microseconds. */
+  private renditionEndUs = 0;
   private renderedFrame: BufferedFrame | null = null;
 
   private rafId = 0;
@@ -140,6 +252,33 @@ export class YumeStream {
   /** Bumped on every media reset; stale decoder flush callbacks compare against it. */
   private mediaGeneration = 0;
 
+  // Diagnostics timing (performance.now() of the last event of each kind).
+  private lastVideoPacketMs: number | null = null;
+  private lastVideoKeyframeMs: number | null = null;
+  private lastAudioPacketMs: number | null = null;
+  private lastAudioConfigMs: number | null = null;
+  private lastVideoFrameMs: number | null = null;
+  private lastAudioDataMs: number | null = null;
+  private lastRenderMs: number | null = null;
+  /** When the current playing run started, used when no frame was rendered yet. */
+  private playbackStartedMs: number | null = null;
+  /** Media time where the current playing run started; no stall before it moves. */
+  private playbackStartUs = 0;
+  /** When the playhead first moved after start; the startup lead is not a stall. */
+  private firstPositionMoveMs: number | null = null;
+  private seeking = false;
+  private activeStall: StallEvent | null = null;
+  /** Frozen position while a stall holds the playback clock, or null when the clock runs. */
+  private heldPositionUs: number | null = null;
+  /** When the current hold started, in performance.now() milliseconds. */
+  private holdStartedMs = 0;
+  /** True while resumeHold() waits for the audio context. */
+  private resuming = false;
+  /** True after a rendition request until the server's new video config arrives. */
+  private pendingRendition = false;
+  private mediaEndUs = { video: 0, audio: 0 };
+  private lastErrorText: string | null = null;
+
   // Quality / ABR
   private qualityMode: 'auto' | 'manual' = 'auto';
   private manualQuality: number | null = null;
@@ -147,6 +286,15 @@ export class YumeStream {
   private targetRendition: number | null = null;
   /** Rendition of the last video config packet (the rendition being decoded). */
   private videoRendition: number | null = null;
+  /** Switch that is requested or being applied, used by the `qualitySwitch` event. */
+  private activeQualitySwitch: {
+    rendition: number;
+    from: number | null;
+    auto: boolean;
+    phase: 'pending' | 'applying' | 'waiting';
+    /** Media time of the new rendition's config packet, in microseconds. */
+    timeUs: number | null;
+  } | null = null;
   private readonly abr = new AbrController();
   private lastAbrCheckMs = 0;
 
@@ -194,6 +342,9 @@ export class YumeStream {
       ...(this.options.startTime !== undefined ? { startTime: this.options.startTime } : {}),
     };
     transport.send(hello);
+    // Tell the server the start position right away, so it keeps the paused
+    // lead from the first packet and does not flood the client before play.
+    transport.send({ type: 'progress', time: this.options.startTime ?? 0, paused: true });
     this.rafId = requestAnimationFrame(this.frameLoop);
     this.startTicker();
     document.addEventListener('visibilitychange', this.handleVisibility);
@@ -279,6 +430,11 @@ export class YumeStream {
     return this.videoRendition;
   }
 
+  /** True while a rendition switch is requested or being applied. */
+  get qualitySwitching(): boolean {
+    return this.activeQualitySwitch !== null;
+  }
+
   /**
    * Turn the video image on or off. When off, video packets are ignored and
    * decoded frames are freed (the canvas holds the last image); audio keeps
@@ -291,15 +447,29 @@ export class YumeStream {
     if (!enabled) {
       for (const buffered of this.frames) buffered.frame.close();
       this.frames = [];
+      this.videoPackets = [];
       if (this.videoDecoder && this.videoDecoder.state === 'configured') this.videoDecoder.reset();
       this.videoConfigured = false;
+      this.renditionEndUs = 0;
+      this.mediaEndUs.video = 0;
+      this.cancelQualitySwitch();
+      this.endStall();
       this.abr.resetAll();
+      // Audio continues without video: let the clock run again.
+      if (this.heldPositionUs !== null && this.playbackState === 'playing') void this.resumeHold();
       return;
     }
     this.videoConfigured = false;
+    this.renditionEndUs = 0;
+    this.mediaEndUs.video = 0;
     const renditions = this.info?.attributes.renditions ?? [];
     if (renditions.length > 0) {
       const index = this.targetRendition ?? this.videoRendition ?? renditions[renditions.length - 1]!.index;
+      if (this.playbackState === 'playing' && this.heldPositionUs === null) {
+        // Video starts again from this position: hold audio/clock until its buffer fills.
+        const posUs = this.positionUs;
+        this.beginHold(posUs, 'buffering', this.bufferDetail(posUs));
+      }
       this.sendRendition(index);
     }
   }
@@ -326,6 +496,11 @@ export class YumeStream {
     return this.positionUs / 1_000_000;
   }
 
+  /** Active picture stall (any cause), or null while frames move normally. */
+  get stalled(): StallEvent | null {
+    return this.activeStall ? { ...this.activeStall } : null;
+  }
+
   /** Effective timeline length in seconds (0 until the first info arrives). */
   get duration(): number {
     return this.durationUs / 1_000_000;
@@ -341,6 +516,53 @@ export class YumeStream {
 
   get streamInfo(): StreamInfo | null {
     return this.info;
+  }
+
+  /** Snapshot of timing, queues and network state, for diagnostics. */
+  getDiagnostics(): YumeDiagnostics {
+    const nowMs = performance.now();
+    const age = (ms: number | null): number | null => (ms === null ? null : Math.round(nowMs - ms));
+    const posUs = this.positionUs;
+    return {
+      nowMs: Math.round(nowMs),
+      state: this.playbackState,
+      positionUs: Math.round(posUs),
+      durationUs: Math.round(this.durationUs),
+      epoch: this.currentEpoch,
+      quality: this.quality,
+      activeRendition: this.videoRendition,
+      targetRendition: this.targetRendition,
+      videoEnabled: this.videoOn,
+      rate: this.playbackRateValue,
+      videoConfigured: this.videoConfigured,
+      audioConfigured: this.audioConfigured,
+      framesBuffered: this.frames.length,
+      videoDecodeQueue: this.videoDecoder?.decodeQueueSize ?? 0,
+      audioDecodeQueue: this.audioDecoder?.decodeQueueSize ?? 0,
+      audioQueue: this.audioQueue.length,
+      audioProcessing: this.audioProcessing,
+      buffering: this.heldPositionUs !== null,
+      videoPacketsQueued: this.videoPackets.length,
+      renditionLeadUs:
+        this.videoOn && this.renditionEndUs > 0 ? Math.round(this.renditionEndUs - posUs) : null,
+      mediaEndLeadUs: {
+        video: this.mediaEndUs.video > 0 ? Math.round(this.mediaEndUs.video - posUs) : null,
+        audio: this.mediaEndUs.audio > 0 ? Math.round(this.mediaEndUs.audio - posUs) : null,
+      },
+      lastVideoPacketAgeMs: age(this.lastVideoPacketMs),
+      lastVideoKeyframeAgeMs: age(this.lastVideoKeyframeMs),
+      lastAudioPacketAgeMs: age(this.lastAudioPacketMs),
+      lastAudioConfigAgeMs: age(this.lastAudioConfigMs),
+      lastVideoFrameAgeMs: age(this.lastVideoFrameMs),
+      lastAudioDataAgeMs: age(this.lastAudioDataMs),
+      lastRenderAgeMs: age(this.lastRenderMs),
+      wsReadyState: this.transport?.readyState ?? null,
+      wsBufferedAmount: this.transport?.bufferedAmount ?? 0,
+      audio: this.output.diagnostics(),
+      visibility: document.visibilityState,
+      endedReceived: this.endedReceived,
+      lastError: this.lastErrorText,
+    };
   }
 
   destroy(): void {
@@ -363,6 +585,7 @@ export class YumeStream {
 
   private get positionUs(): number {
     if (this.playbackState === 'playing') {
+      if (this.heldPositionUs !== null) return Math.min(this.heldPositionUs, this.durationUs);
       const clock = this.output.clockUs();
       if (clock !== null) return Math.min(clock, this.durationUs);
       return Math.min(this.pausedPositionUs, this.durationUs);
@@ -370,16 +593,143 @@ export class YumeStream {
     return Math.min(this.pausedPositionUs, this.durationUs);
   }
 
+  /**
+   * Start playback at `mediaUs`. Audio starts only when enough media is
+   * buffered ahead; until then the player is in a buffering stall with the
+   * clock held at `mediaUs`.
+   */
   private async startPlayback(mediaUs: number): Promise<void> {
+    const generation = this.mediaGeneration;
+    try {
+      await this.output.prepare();
+    } catch (err) {
+      this.emit('error', err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+    if (this.destroyed || this.mediaGeneration !== generation) return;
+    if (this.playbackState !== 'playing') this.setState('playing');
+    this.sendProgress();
+    if (!this.bufferReady(mediaUs)) {
+      this.beginHold(mediaUs, 'buffering', this.bufferDetail(mediaUs));
+      return;
+    }
+    this.heldPositionUs = null;
+    await this.startAudioAt(mediaUs, generation);
+  }
+
+  private async startAudioAt(mediaUs: number, generation: number): Promise<void> {
     try {
       await this.output.start(mediaUs);
     } catch (err) {
       this.emit('error', err instanceof Error ? err : new Error(String(err)));
       return;
     }
-    if (this.destroyed) return;
+    if (this.destroyed || this.mediaGeneration !== generation) return;
+    this.heldPositionUs = null;
+    this.playbackStartedMs = performance.now();
+    this.playbackStartUs = mediaUs;
+    this.firstPositionMoveMs = null;
     this.setState('playing');
     this.sendProgress();
+  }
+
+  /** True when enough media for a smooth run is buffered ahead of `posUs`. */
+  private bufferReady(posUs: number): boolean {
+    const remaining = Math.max(0, this.durationUs - posUs);
+    const needUs = Math.min(BUFFER_AHEAD_US, remaining);
+    if (this.videoOn) {
+      if (!this.endedReceived) {
+        if (this.renditionEndUs + BUFFER_SLACK_US - posUs < needUs) return false;
+        if (this.info?.attributes.audio && this.mediaEndUs.audio + BUFFER_SLACK_US - posUs < needUs) {
+          return false;
+        }
+      }
+      // The first frame at the resume position must be decoded and ready.
+      if (!this.videoConfigured) return false;
+      if (!this.hasFrameAt(posUs)) return false;
+    } else if (!this.endedReceived) {
+      if (this.info?.attributes.audio && this.mediaEndUs.audio + BUFFER_SLACK_US - posUs < needUs) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private hasFrameAt(posUs: number): boolean {
+    const first = this.frames[0];
+    if (first && first.tsUs <= posUs + 1_000) return true;
+    // The frame already on screen also counts while it still covers the position.
+    const shown = this.renderedFrame;
+    if (!shown || shown.tsUs > posUs + 1_000) return false;
+    return shown.tsUs + shown.durUs > posUs;
+  }
+
+  /** Human-readable buffer state, used as the stall detail. */
+  private bufferDetail(posUs: number): string {
+    const remaining = Math.max(0, this.durationUs - posUs);
+    const needUs = Math.min(BUFFER_AHEAD_US, remaining);
+    const parts = [`need ${(needUs / 1_000_000).toFixed(1)}s buffered ahead`];
+    if (this.videoOn) {
+      parts.push(`video ${(Math.max(0, this.renditionEndUs - posUs) / 1_000_000).toFixed(1)}s`);
+    }
+    if (this.info?.attributes.audio) {
+      parts.push(`audio ${(Math.max(0, this.mediaEndUs.audio - posUs) / 1_000_000).toFixed(1)}s`);
+    }
+    if (Math.abs(this.playbackRateValue - 1) > 0.001) parts.push(`at ${this.playbackRateValue}x`);
+    return parts.join(', ');
+  }
+
+  /**
+   * Freeze the playback clock (and so audio and the progress position) at
+   * `posUs` and start a stall. The clock runs again only when enough media
+   * is buffered ahead.
+   */
+  private beginHold(posUs: number, reason: StallReason, detail: string): void {
+    const nowMs = performance.now();
+    this.heldPositionUs = posUs;
+    this.pausedPositionUs = posUs;
+    this.holdStartedMs = nowMs;
+    this.output.pause();
+    if (this.activeStall) return;
+    this.activeStall = {
+      active: true,
+      reason,
+      detail,
+      position: posUs / 1_000_000,
+      playbackRate: this.playbackRateValue,
+    };
+    this.emit('stall', { ...this.activeStall });
+  }
+
+  /** Start audio again at the held position once the buffer is ready. */
+  private async resumeHold(): Promise<void> {
+    const posUs = this.heldPositionUs;
+    if (posUs === null || this.resuming || this.playbackState !== 'playing' || this.destroyed) return;
+    this.resuming = true;
+    const generation = this.mediaGeneration;
+    try {
+      await this.output.start(posUs);
+      if (
+        this.destroyed ||
+        this.mediaGeneration !== generation ||
+        this.heldPositionUs !== posUs ||
+        this.playbackState !== 'playing'
+      ) {
+        return;
+      }
+      this.heldPositionUs = null;
+      const nowMs = performance.now();
+      this.playbackStartedMs = nowMs;
+      this.playbackStartUs = posUs;
+      this.firstPositionMoveMs = null;
+      const gapMs = this.lastRenderMs === null ? undefined : Math.round(nowMs - this.lastRenderMs);
+      this.endStall(gapMs);
+      this.sendProgress();
+    } catch (err) {
+      this.emit('error', err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      this.resuming = false;
+    }
   }
 
   private seekInternal(time: number): void {
@@ -387,6 +737,7 @@ export class YumeStream {
     const maxTime = Math.max(0, this.durationUs / 1_000_000 - 0.05);
     const clamped = Math.min(Math.max(0, time), maxTime);
     this.autoPlayOnInfo = this.playbackState === 'playing';
+    this.seeking = true;
     this.resetMedia();
     this.pausedPositionUs = clamped * 1_000_000;
     this.transport?.send({ type: 'seek', time: clamped });
@@ -404,10 +755,73 @@ export class YumeStream {
   private setState(next: PlaybackState): void {
     if (this.playbackState === next) return;
     this.playbackState = next;
+    if (next !== 'playing') {
+      this.heldPositionUs = null;
+      this.endStall();
+    }
     this.emit('state', next);
   }
 
+  /** End an active picture stall (a frame was rendered or playback stopped). */
+  private endStall(gapMs?: number): void {
+    const stall = this.activeStall;
+    if (!stall) return;
+    this.activeStall = null;
+    this.emit('stall', {
+      ...stall,
+      active: false,
+      position: this.positionUs / 1_000_000,
+      ...(gapMs !== undefined ? { gapMs } : {}),
+    });
+  }
+
+  /** Classify why no frame can be drawn at `posUs`. */
+  private classifyVideoStall(posUs: number, nowMs: number): { reason: StallReason; detail: string } {
+    const rate = this.playbackRateValue;
+    const rateNote = Math.abs(rate - 1) > 0.001 ? ` at ${rate}x` : '';
+    const sw = this.activeQualitySwitch;
+    if (sw && sw.phase !== 'pending') {
+      return {
+        reason: 'quality-switch',
+        detail: `waiting for rendition ${sw.rendition} from ${sw.from ?? '-'} (${sw.auto ? 'auto' : 'manual'})${rateNote}`,
+      };
+    }
+    const wsState = this.transport?.readyState ?? null;
+    if (wsState !== null && wsState !== 1) {
+      return { reason: 'network', detail: `WebSocket readyState ${wsState}${rateNote}` };
+    }
+    const leadUs = this.mediaEndUs.video - posUs;
+    const leadText = `${(leadUs / 1_000_000).toFixed(2)}s`;
+    const lastPacketAgeMs =
+      this.lastVideoPacketMs === null ? null : Math.round(nowMs - this.lastVideoPacketMs);
+    if (this.mediaEndUs.video <= 0 || leadUs <= 50_000) {
+      return {
+        reason: 'network',
+        detail:
+          `no video packets at the playhead${rateNote} ` +
+          `(lead ${leadText}, last packet ${lastPacketAgeMs === null ? 'none' : `${lastPacketAgeMs}ms ago`})`,
+      };
+    }
+    const queue = this.videoDecoder?.decodeQueueSize ?? 0;
+    if (queue > 0 || this.frames.length === 0) {
+      return {
+        reason: 'decode',
+        detail: `decoder did not produce the next frame (decode queue ${queue}, buffered ${this.frames.length}${rateNote})`,
+      };
+    }
+    const nextTsUs = this.frames[0]!.tsUs;
+    return {
+      reason: 'decode',
+      detail:
+        `next frame at ${(nextTsUs / 1_000_000).toFixed(2)}s is not ready ` +
+        `(position ${(posUs / 1_000_000).toFixed(2)}s, buffered ${this.frames.length}${rateNote})`,
+    };
+  }
+
   private emit<E extends keyof YumeEventMap>(event: E, payload: YumeEventMap[E]): void {
+    if (event === 'error') {
+      this.lastErrorText = payload instanceof Error ? payload.message : String(payload);
+    }
     const set = this.listeners.get(event);
     if (!set) return;
     for (const listener of [...set]) {
@@ -465,10 +879,13 @@ export class YumeStream {
     this.durationUs = info.attributes.duration * 1_000_000;
 
     this.resetMedia();
+    this.seeking = false;
     this.pausedPositionUs = Math.min(Math.max(0, startUs), this.durationUs);
     // A new epoch restarts both decoders with fresh config packets.
     this.videoConfigured = false;
     this.audioConfigured = false;
+    // Report the new position at once, before the media packets arrive.
+    this.sendProgress();
 
     if (autoPlay) {
       void this.startPlayback(this.pausedPositionUs);
@@ -487,16 +904,32 @@ export class YumeStream {
     const isConfig = (header.flags & PacketFlags.Config) !== 0;
     const isKeyframe = (header.flags & PacketFlags.Keyframe) !== 0;
 
+    const nowMs = performance.now();
+    const mediaEndUs = header.timestampUs + header.durationUs;
     if (header.track === PacketTrack.Video) {
       if (!this.videoOn) return;
-      this.abr.noteMedia(header.timestampUs + header.durationUs);
-      if (isConfig) this.configureVideo(payload, header);
-      else this.decodeVideo(payload, header, isKeyframe);
-    } else if (header.track === PacketTrack.Audio) {
-      this.abr.noteMedia(header.timestampUs + header.durationUs);
       if (isConfig) {
+        this.configureVideo(payload, header);
+      } else if (!this.pendingRendition) {
+        if (mediaEndUs > this.mediaEndUs.video) this.mediaEndUs.video = mediaEndUs;
+        if (mediaEndUs > this.renditionEndUs) this.renditionEndUs = mediaEndUs;
+        this.abr.noteMedia(this.renditionEndUs);
+        this.lastVideoPacketMs = nowMs;
+        if (isKeyframe) this.lastVideoKeyframeMs = nowMs;
+        this.videoPackets.push({
+          data: payload,
+          timestampUs: header.timestampUs,
+          durationUs: header.durationUs,
+          keyframe: isKeyframe,
+        });
+      }
+    } else if (header.track === PacketTrack.Audio) {
+      if (mediaEndUs > this.mediaEndUs.audio) this.mediaEndUs.audio = mediaEndUs;
+      if (isConfig) {
+        this.lastAudioConfigMs = nowMs;
         this.enqueueAudio({ kind: 'config', description: new Uint8Array(payload) });
       } else {
+        this.lastAudioPacketMs = nowMs;
         this.enqueueAudio({
           kind: 'packet',
           data: new Uint8Array(payload),
@@ -514,7 +947,8 @@ export class YumeStream {
     const rendition =
       renditions.find((r) => r.index === header.rendition) ?? renditions[renditions.length - 1] ?? null;
     if (!rendition) return;
-    const switching = this.videoRendition !== null && this.videoRendition !== rendition.index;
+    const previousRendition = this.videoRendition;
+    const switching = previousRendition !== null && previousRendition !== rendition.index;
 
     if (!this.videoDecoder) {
       this.videoDecoder = new VideoDecoder({
@@ -538,14 +972,23 @@ export class YumeStream {
     }
     void avcC;
 
-    if (switching) {
-      // Old-rendition frames at or after the switch point are replaced by the new rendition.
-      const remaining: BufferedFrame[] = [];
-      for (const buffered of this.frames) {
-        if (buffered.tsUs >= header.timestampUs) buffered.frame.close();
-        else remaining.push(buffered);
-      }
-      this.frames = remaining;
+    // Any video config starts a fresh packet stream: drop queued encoded
+    // packets and decoded frames at or after the config time (the server
+    // sends those frames again from the new segment).
+    this.pendingRendition = false;
+    this.videoPackets = [];
+    this.mediaEndUs.video = header.timestampUs;
+    this.renditionEndUs = header.timestampUs;
+    this.abr.resetMedia();
+    const remaining: BufferedFrame[] = [];
+    for (const buffered of this.frames) {
+      if (buffered.tsUs >= header.timestampUs) buffered.frame.close();
+      else remaining.push(buffered);
+    }
+    this.frames = remaining;
+    if (this.renderedFrame && this.renderedFrame.tsUs >= header.timestampUs) {
+      this.renderedFrame.frame.close();
+      this.renderedFrame = null;
     }
     if (this.videoRendition !== rendition.index) {
       this.videoRendition = rendition.index;
@@ -557,6 +1000,40 @@ export class YumeStream {
         bitrate: rendition.bitrate,
         auto: this.qualityMode === 'auto',
       });
+    }
+
+    // The decoder now switches to the new rendition. The old frames are gone
+    // at/after header.timestampUs, so a visible gap starts here and ends when
+    // the first new frame is rendered.
+    if (switching) {
+      const active = this.activeQualitySwitch;
+      if (active && active.rendition === rendition.index) {
+        active.phase = 'applying';
+        active.timeUs = header.timestampUs;
+        this.emit('qualitySwitch', {
+          rendition: active.rendition,
+          from: active.from,
+          auto: active.auto,
+          active: false,
+          phase: 'applying',
+        });
+      } else {
+        const auto = active?.auto ?? this.qualityMode === 'auto';
+        this.activeQualitySwitch = {
+          rendition: rendition.index,
+          from: previousRendition,
+          auto,
+          phase: 'applying',
+          timeUs: header.timestampUs,
+        };
+        this.emit('qualitySwitch', {
+          rendition: rendition.index,
+          from: previousRendition,
+          auto,
+          active: false,
+          phase: 'applying',
+        });
+      }
     }
   }
 
@@ -596,7 +1073,10 @@ export class YumeStream {
     if (!this.info) return;
     if (!this.audioDecoder) {
       this.audioDecoder = new AudioDecoder({
-        output: (data) => this.output.enqueue(data),
+        output: (data) => {
+          this.lastAudioDataMs = performance.now();
+          this.output.enqueue(data);
+        },
         error: (err) => this.emit('error', err),
       });
     }
@@ -627,19 +1107,34 @@ export class YumeStream {
     }
   }
 
-  private decodeVideo(data: Uint8Array, header: PacketHeader, keyframe: boolean): void {
-    if (!this.videoDecoder || !this.videoConfigured) return;
-    try {
-      this.videoDecoder.decode(
-        new EncodedVideoChunk({
-          type: keyframe ? 'key' : 'delta',
-          timestamp: header.timestampUs,
-          duration: header.durationUs,
-          data: new Uint8Array(data),
-        }),
-      );
-    } catch (err) {
-      this.emit('error', err instanceof Error ? err : new Error(String(err)));
+  /**
+   * Submit queued video packets to the decoder, but only up to
+   * DECODE_AHEAD_US ahead of the playhead. The rest stay in the packet queue,
+   * so a large network buffer does not turn into a large buffer of decoded
+   * frames in memory.
+   */
+  private pumpVideoDecode(posUs: number): void {
+    const decoder = this.videoDecoder;
+    if (!decoder || !this.videoConfigured) return;
+    const horizonUs = posUs + DECODE_AHEAD_US;
+    while (this.videoPackets.length > 0) {
+      const next = this.videoPackets[0]!;
+      if (next.timestampUs > horizonUs) break;
+      if (decoder.decodeQueueSize >= MAX_DECODE_QUEUE) break;
+      this.videoPackets.shift();
+      try {
+        decoder.decode(
+          new EncodedVideoChunk({
+            type: next.keyframe ? 'key' : 'delta',
+            timestamp: next.timestampUs,
+            duration: next.durationUs,
+            data: new Uint8Array(next.data),
+          }),
+        );
+      } catch (err) {
+        this.emit('error', err instanceof Error ? err : new Error(String(err)));
+        break;
+      }
     }
   }
 
@@ -664,6 +1159,7 @@ export class YumeStream {
       frame.close();
       return;
     }
+    this.lastVideoFrameMs = performance.now();
     const frameRate = this.info?.attributes.video.frameRate ?? 30;
     const durUs = frame.duration ?? Math.round(1_000_000 / frameRate);
     this.frames.push({ frame, tsUs: frame.timestamp, durUs });
@@ -672,8 +1168,63 @@ export class YumeStream {
   /** Ask the server to use `index` from the current playback position on. */
   private sendRendition(index: number): void {
     this.targetRendition = index;
-    const time = Math.min(Math.max(0, this.position), Math.max(0, this.duration - 0.05));
+    const posUs = this.positionUs;
+    const time = Math.min(Math.max(0, posUs / 1_000_000), Math.max(0, this.duration - 0.05));
+    const hasVideo = this.videoRendition !== null;
+    const switching = hasVideo && index !== this.videoRendition;
+    if (switching) this.startQualitySwitch(index);
+    else this.cancelQualitySwitch();
+    if (hasVideo) {
+      // The server restarts video from this position: old packets and
+      // old-rendition data do not count for the new buffer.
+      this.pendingRendition = true;
+      this.videoPackets = [];
+      this.mediaEndUs.video = posUs;
+      this.renditionEndUs = posUs;
+      this.abr.resetMedia();
+      if (this.playbackState === 'playing' && this.heldPositionUs === null) {
+        // Hold audio/clock until the new rendition buffer fills, so the
+        // picture does not jump to a late frame.
+        this.beginHold(posUs, switching ? 'quality-switch' : 'buffering', this.bufferDetail(posUs));
+      }
+    }
+    if (this.playbackState === 'playing') {
+      // Report the held playhead first, so the server starts the new
+      // rendition at the exact position where the player waits.
+      this.sendProgress();
+    }
     this.transport?.send({ type: 'selectRendition', index, time });
+  }
+
+  private startQualitySwitch(rendition: number): void {
+    const active = this.activeQualitySwitch;
+    if (active && active.rendition === rendition) return; // already switching there
+    if (active) {
+      this.emit('qualitySwitch', {
+        rendition: active.rendition,
+        from: active.from,
+        auto: active.auto,
+        active: false,
+        phase: 'cancelled',
+      });
+    }
+    const from = this.videoRendition;
+    const auto = this.qualityMode === 'auto';
+    this.activeQualitySwitch = { rendition, from, auto, phase: 'pending', timeUs: null };
+    this.emit('qualitySwitch', { rendition, from, auto, active: false, phase: 'pending' });
+  }
+
+  private cancelQualitySwitch(): void {
+    const active = this.activeQualitySwitch;
+    if (!active) return;
+    this.activeQualitySwitch = null;
+    this.emit('qualitySwitch', {
+      rendition: active.rendition,
+      from: active.from,
+      auto: active.auto,
+      active: false,
+      phase: 'cancelled',
+    });
   }
 
   /** ABR: check the media lead and step the rendition up or down when needed. */
@@ -683,6 +1234,9 @@ export class YumeStream {
     // Near the end of the stream the lead is small because little media is left,
     // not because the connection is slow.
     if (this.endedReceived || this.durationUs - this.positionUs < 2_000_000) return;
+    // While a stall holds the clock, give the buffer a moment to fill before
+    // treating a low lead as a slow connection.
+    if (this.heldPositionUs !== null && nowMs - this.holdStartedMs < ABR_HOLD_GRACE_MS) return;
     if (nowMs - this.lastAbrCheckMs < ABR_CHECK_INTERVAL_MS) return;
     this.lastAbrCheckMs = nowMs;
     const renditions = this.info.attributes.renditions;
@@ -695,6 +1249,24 @@ export class YumeStream {
 
   private resetMedia(): void {
     this.mediaGeneration++;
+    this.heldPositionUs = null;
+    this.holdStartedMs = 0;
+    this.cancelQualitySwitch();
+    this.endStall();
+    this.playbackStartedMs = null;
+    this.playbackStartUs = 0;
+    this.firstPositionMoveMs = null;
+    this.lastVideoPacketMs = null;
+    this.lastVideoKeyframeMs = null;
+    this.lastAudioPacketMs = null;
+    this.lastAudioConfigMs = null;
+    this.lastVideoFrameMs = null;
+    this.lastAudioDataMs = null;
+    this.lastRenderMs = null;
+    this.mediaEndUs = { video: 0, audio: 0 };
+    this.pendingRendition = false;
+    this.videoPackets = [];
+    this.renditionEndUs = 0;
     if (this.videoDecoder && this.videoDecoder.state === 'configured') this.videoDecoder.reset();
     this.videoConfigured = false;
     this.audioWorkerToken++;
@@ -763,7 +1335,7 @@ export class YumeStream {
   private readonly handleVisibility = (): void => {
     if (this.destroyed) return;
     this.output.ensureRunning();
-    if (!document.hidden) this.servicePlayback();
+    this.servicePlayback();
   };
 
   private readonly frameLoop = (): void => {
@@ -784,9 +1356,22 @@ export class YumeStream {
     const posUs = this.positionUs;
     this.output.ensureRunning();
     this.output.schedule();
+    this.pumpVideoDecode(posUs);
     if (document.hidden) this.trimExpiredFrames(posUs);
     this.updateAbr(nowMs);
-    if (this.playbackState === 'playing' && nowMs - this.lastProgressSentMs >= PROGRESS_INTERVAL_MS) {
+    // A held stall ends only when enough media is buffered (and decoded) ahead.
+    if (
+      this.playbackState === 'playing' &&
+      this.heldPositionUs !== null &&
+      !this.resuming &&
+      this.bufferReady(this.heldPositionUs)
+    ) {
+      void this.resumeHold();
+    }
+    // Send the playhead in every state, so the server also respects the send
+    // lead while the player is idle or paused (it must not send the whole
+    // stream ahead and fill the decoders).
+    if (this.info && nowMs - this.lastProgressSentMs >= PROGRESS_INTERVAL_MS) {
       this.sendProgress();
     }
 
@@ -830,18 +1415,88 @@ export class YumeStream {
   private renderAt(posUs: number): void {
     // Frames that ended before the current position were skipped (or are late).
     this.trimExpiredFrames(posUs);
+    const held = this.heldPositionUs !== null;
 
     let chosenIndex = -1;
     for (let i = 0; i < this.frames.length; i++) {
       if (this.frames[i]!.tsUs <= posUs + 1_000) chosenIndex = i;
       else break;
     }
-    if (chosenIndex < 0) return;
+    if (chosenIndex < 0) {
+      const nowMs = performance.now();
+      if (
+        this.playbackState === 'playing' &&
+        !held &&
+        posUs > this.playbackStartUs &&
+        this.firstPositionMoveMs === null
+      ) {
+        this.firstPositionMoveMs = nowMs;
+      }
+      const referenceMs = Math.max(
+        this.lastRenderMs ?? 0,
+        this.playbackStartedMs ?? 0,
+        this.firstPositionMoveMs ?? 0,
+      );
+      const stuckMs = nowMs - referenceMs;
+      // No frame can be drawn right now. If a new rendition is being applied,
+      // the old frames are used up and the screen is waiting for the first new
+      // frame: this is the visible gap of a quality switch.
+      const active = this.activeQualitySwitch;
+      if (active && active.phase === 'applying' && stuckMs >= STALL_THRESHOLD_MS) {
+        active.phase = 'waiting';
+        this.emit('qualitySwitch', {
+          rendition: active.rendition,
+          from: active.from,
+          auto: active.auto,
+          active: true,
+          phase: 'waiting',
+        });
+      }
+      // The picture can not move: start a stall and hold the clock (audio and
+      // the position wait for the video). The clock runs again when the
+      // buffer fills or a frame for the position is ready.
+      if (
+        !this.activeStall &&
+        !held &&
+        this.playbackState === 'playing' &&
+        this.videoOn &&
+        !this.seeking &&
+        !document.hidden &&
+        posUs > this.playbackStartUs &&
+        stuckMs >= STALL_THRESHOLD_MS
+      ) {
+        const { reason, detail } = this.classifyVideoStall(posUs, nowMs);
+        this.beginHold(posUs, reason, detail);
+      }
+      return;
+    }
 
     const chosen = this.frames[chosenIndex]!;
     if (chosen.frame !== this.renderedFrame?.frame && this.renderer) {
+      let renderNowMs: number | null = null;
       try {
         this.renderer.render(chosen.frame);
+        renderNowMs = performance.now();
+        const previousRenderMs = this.lastRenderMs;
+        this.lastRenderMs = renderNowMs;
+        const activeSwitch = this.activeQualitySwitch;
+        if (
+          activeSwitch &&
+          activeSwitch.phase !== 'pending' &&
+          (activeSwitch.timeUs === null || chosen.tsUs >= activeSwitch.timeUs)
+        ) {
+          this.activeQualitySwitch = null;
+          this.emit('qualitySwitch', {
+            rendition: activeSwitch.rendition,
+            from: activeSwitch.from,
+            auto: activeSwitch.auto,
+            active: false,
+            phase: 'done',
+            ...(previousRenderMs !== null
+              ? { gapMs: Math.round(renderNowMs - previousRenderMs) }
+              : {}),
+          });
+        }
       } catch (err) {
         this.emit('error', err instanceof Error ? err : new Error(String(err)));
       }

@@ -46,6 +46,23 @@ export interface ClockAnchor {
   rate: number;
 }
 
+/** Snapshot of the audio output state, for diagnostics. */
+export interface AudioDiagnostics {
+  contextState: AudioContextState | null;
+  contextTime: number | null;
+  anchor: ClockAnchor | null;
+  clockUs: number | null;
+  queuedChunks: number;
+  scheduledChunks: number;
+  stretchFedChunks: number;
+  /** End of the newest decoded chunk in the queue, in media microseconds. */
+  decodedEndUs: number | null;
+  endOfStream: boolean;
+  channels: number;
+  sampleRate: number;
+  stretcherActive: boolean;
+}
+
 export class AudioOutput {
   private ctx: AudioContext | null = null;
   private gain: GainNode | null = null;
@@ -63,17 +80,30 @@ export class AudioOutput {
   private readonly stretchSources = new Set<AudioBufferSourceNode>();
   /** True after the decoder flushed at the end of the stream (for the final stretch tail). */
   private endOfStream = false;
+  /** Bumped on pause/reset/close; a start() waiting for resume() gives up when it changes. */
+  private anchorToken = 0;
+
+  /** Create and resume the context. Must be called from a user gesture (play button). */
+  async prepare(): Promise<void> {
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') await ctx.resume();
+  }
 
   /** Prepare the audio context. Must be called from a user gesture (play button). */
   async start(mediaUs: number): Promise<void> {
     const ctx = this.ensureContext();
-    if (ctx.state === 'suspended') await ctx.resume();
+    const token = this.anchorToken;
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+      if (this.anchorToken !== token) return;
+    }
     this.anchor = { mediaUs, ctxTime: ctx.currentTime + START_LEAD_S, rate: this.rate };
     this.prepareForAnchor();
   }
 
   /** Stop scheduled sources but keep the chunk queue for the next start(). */
   pause(): void {
+    this.anchorToken++;
     this.stopSources();
     this.anchor = null;
     this.stretcher = null;
@@ -106,6 +136,7 @@ export class AudioOutput {
 
   /** Stop everything and drop queued audio (seek / epoch change). */
   reset(): void {
+    this.anchorToken++;
     this.stopSources();
     this.chunks = [];
     this.anchor = null;
@@ -115,6 +146,7 @@ export class AudioOutput {
   }
 
   close(): void {
+    this.anchorToken++;
     this.stopSources();
     this.chunks = [];
     this.anchor = null;
@@ -152,6 +184,34 @@ export class AudioOutput {
     if (!this.ctx || !this.anchor) return null;
     const elapsed = Math.max(0, this.ctx.currentTime - this.anchor.ctxTime);
     return this.anchor.mediaUs + elapsed * this.anchor.rate * 1_000_000;
+  }
+
+  /** Snapshot of the audio clock and queue state, for diagnostics. */
+  diagnostics(): AudioDiagnostics {
+    const ctx = this.ctx;
+    let scheduledChunks = 0;
+    let stretchFedChunks = 0;
+    let decodedEndUs: number | null = null;
+    for (const chunk of this.chunks) {
+      if (chunk.scheduled) scheduledChunks++;
+      if (chunk.stretchFed) stretchFedChunks++;
+      const endUs = chunk.tsUs + Math.round((chunk.frames * 1_000_000) / chunk.sampleRate);
+      if (decodedEndUs === null || endUs > decodedEndUs) decodedEndUs = endUs;
+    }
+    return {
+      contextState: ctx?.state ?? null,
+      contextTime: ctx ? Number(ctx.currentTime.toFixed(3)) : null,
+      anchor: this.anchor ? { ...this.anchor } : null,
+      clockUs: this.clockUs(),
+      queuedChunks: this.chunks.length,
+      scheduledChunks,
+      stretchFedChunks,
+      decodedEndUs,
+      endOfStream: this.endOfStream,
+      channels: this.channels,
+      sampleRate: this.sampleRate,
+      stretcherActive: this.stretcher !== null,
+    };
   }
 
   /** Anchor media time at the AudioContext clock. */

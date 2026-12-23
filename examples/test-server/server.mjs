@@ -160,8 +160,59 @@ const MIME = {
   '.svg': 'image/svg+xml',
 };
 
+// Diagnostic log lines sent by clients (page /diag POST). Kept in memory so
+// the server owner can read them with GET /diag while debugging a device.
+const MAX_DIAG_ENTRIES = 2000;
+const diagLog = [];
+
 const pageHandler = (req, res) => {
-  const urlPath = new URL(req.url ?? '/', 'http://localhost').pathname;
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const urlPath = url.pathname;
+  if (urlPath === '/diag') {
+    if (req.method === 'POST') {
+      let body = '';
+      let size = 0;
+      req.on('data', (chunk) => {
+        size += chunk.length;
+        if (size <= 512 * 1024) body += chunk.toString('utf8');
+      });
+      req.on('end', () => {
+        try {
+          const data = JSON.parse(body);
+          const session = typeof data.session === 'string' ? data.session.slice(0, 32) : 'unknown';
+          const entries = Array.isArray(data.entries) ? data.entries : [];
+          const receivedAt = Date.now();
+          for (const entry of entries) {
+            if (!entry || typeof entry.msg !== 'string') continue;
+            diagLog.push({
+              receivedAt,
+              t: typeof entry.t === 'number' ? entry.t : receivedAt,
+              session,
+              level: typeof entry.level === 'string' ? entry.level.slice(0, 8) : 'info',
+              msg: entry.msg.slice(0, 4000),
+            });
+          }
+          while (diagLog.length > MAX_DIAG_ENTRIES) diagLog.shift();
+        } catch {
+          // Ignore malformed diagnostic bodies.
+        }
+        res.writeHead(204);
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'GET') {
+      if (url.searchParams.has('clear')) diagLog.length = 0;
+      const limit = Number(url.searchParams.get('limit') ?? 500);
+      const entries = diagLog.slice(-Math.min(Math.max(1, limit), MAX_DIAG_ENTRIES));
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ count: diagLog.length, now: Date.now(), entries }, null, 2));
+      return;
+    }
+    res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Method not allowed');
+    return;
+  }
   const relative = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
   const filePath = path.resolve(clientDir, relative);
   if (!filePath.startsWith(clientDir + path.sep) && filePath !== path.join(clientDir, 'index.html')) {
@@ -210,6 +261,7 @@ if (useHttps) {
 
 pageServer.listen(pagePort, host, () => {
   console.log(`Test page:          ${httpProto}://${exposed ? 'localhost' : host}:${pagePort}`);
+  console.log(`Client diagnostics: ${httpProto}://${exposed ? 'localhost' : host}:${pagePort}/diag  (GET to read, ?clear=1 to reset)`);
   if (useHttps) {
     console.log('HTTPS uses a self-signed certificate: accept the browser warning once.');
   }
