@@ -63,6 +63,24 @@ post-processing.
 - Playback keeps running in a hidden tab (Worker timer).
 - See [docs/architecture.md](docs/architecture.md) for how it works.
 
+## Performance
+
+Measured on 23 December 2026 for commit `1f62ee1` plus a client fix for
+buffered mutes (detail in [docs/performance.md](docs/performance.md)).
+Machine: Intel Core i5-12500H (16 threads), 15 GB RAM, Node.js 26, ffmpeg
+9.1, headless Chrome 158 with software WebGL2 (no GPU).
+
+- Server: first video packet in 0.10 s (180p) to 0.41 s (1080p); a 10 s
+  buffer fills in 0.42 s to 1.30 s.
+- 4 viewers share one encode: +1.7% server CPU and +5.6% fill time over
+  1 viewer (1.19 s vs 1.17 s CPU for 12 s of 1080p).
+- Interrupt plan message: 0.8 - 2.6 ms on the server; a cold insert or cut
+  needs 0.39 - 0.40 s to encode the new source.
+- Browser 1080p playback (software rendering): 26 fps drawn, median frame
+  gap 37 ms, no stalls, 9.7 - 11.9 s video lead; server uses 3% of one
+  core, Chrome 3.45 cores (software rendering; a real GPU uses much less).
+- Seek shows a frame in 0.11 - 0.37 s. All functional checks pass.
+
 ## Planned
 
 - Subtitles: ASS/SSA with SubtitlesOctopus, SRT/VTT with a built-in renderer,
