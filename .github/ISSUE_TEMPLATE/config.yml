@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/RidvanKr/Yume-Stream/discussions
+    about: Ask a question or share an idea in GitHub Discussions.
+  - name: Report a security problem
+    url: https://github.com/RidvanKr/Yume-Stream/security/advisories/new
+    about: Report security problems privately. Do not open a public issue.
