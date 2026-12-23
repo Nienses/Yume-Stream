@@ -7,11 +7,16 @@
   "workspaces": [
     "packages/*"
   ],
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "build": "npm run build -w @yume-stream/protocol && npm run build -w @yume-stream/server && npm run build -w @yume-stream/client && npm run build:example",
     "build:example": "esbuild examples/test-client/main.ts --bundle --format=esm --outfile=examples/test-client/dist/main.js",
     "example": "node examples/test-server/server.mjs",
-    "typecheck": "npm run typecheck -w @yume-stream/protocol && npm run typecheck -w @yume-stream/server && npm run typecheck -w @yume-stream/client"
+    "typecheck": "npm run typecheck -w @yume-stream/protocol && npm run typecheck -w @yume-stream/server && npm run typecheck -w @yume-stream/client",
+    "test": "npm run build && node scripts/checks/run.mjs",
+    "test:server": "npm run build && node scripts/checks/run.mjs --no-browser"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

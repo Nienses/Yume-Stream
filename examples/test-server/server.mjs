@@ -68,11 +68,12 @@ if (!existsSync(mediaPath)) {
     'ffmpeg',
     [
       '-y', '-loglevel', 'error',
-      '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=30',
+      '-f', 'lavfi', '-i', 'testsrc2=size=1024x576:rate=30',
       '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
-      '-t', '10',
-      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac',
+      '-vf', "lutrgb=r='val/3':g='val/3':b='val/3'",
+      '-t', '39.775',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-ac', '2',
       mediaPath,
     ],
     { stdio: 'inherit' },
@@ -95,7 +96,7 @@ if (!existsSync(clipPath)) {
       '-f', 'lavfi', '-i', 'testsrc2=size=1024x576:rate=30',
       '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000',
       '-t', '6',
-      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
       '-c:a', 'aac',
       clipPath,
     ],
@@ -108,7 +109,7 @@ if (!existsSync(clipPath)) {
 }
 
 // Sample subtitle tracks used by the test page (SRT, WebVTT and ASS).
-// They use the first seconds so they also work with the auto-created 10 s video.
+// They cover the first seconds and cues at 20 s and 30 s of the test video.
 const subtitleDir = path.join(root, 'media');
 const sampleSubtitles = {
   srt: path.join(subtitleDir, 'sub-en.srt'),
