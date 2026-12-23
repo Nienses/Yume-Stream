@@ -7,9 +7,11 @@ the pull request steps.
 
 Requirements:
 
-- Node.js 20 or newer.
+- Node.js 24 or newer (tested on Node 24 and Node 26).
 - `ffmpeg` and `ffprobe` in `PATH`, with `libx264` and `libopus`.
-- A Chromium browser (Chrome or Edge) with WebCodecs for the test page.
+- `openssl` for the HTTPS test server and browser checks.
+- A Chromium browser (Chrome or Edge) with WebCodecs for the test page and
+  the browser checks.
 
 Install and build:
 
@@ -24,6 +26,7 @@ The repo uses npm workspaces:
 - `packages/server`: Node.js server, ffmpeg pipeline, segment cache.
 - `packages/client`: browser client, WebCodecs, renderer, audio.
 - `examples/`: test server and test page.
+- `scripts/checks/`: automated server, audio and browser checks.
 
 ## Checks
 
@@ -31,18 +34,32 @@ Run these before you open a pull request:
 
 ```bash
 npm run typecheck
-npm run build
+npm test
 ```
 
-For changes to playback, audio or quality logic, also try the example page:
+`npm test` builds the packages and runs every check in `scripts/checks/`:
+server checks, the audio stretch check, and browser checks in headless Chrome
+through the Chrome DevTools Protocol. It needs `ffmpeg`, `ffprobe`, `openssl`
+and Chrome. Set `CHROME_BIN` when Chrome is not `google-chrome-stable` in
+`PATH`. The first run creates the test videos in `media/` (gitignored).
+
+For a quick check without a browser:
+
+```bash
+npm run test:server
+```
+
+For changes to playback, UI or subtitles, also try the example page:
 
 ```bash
 npm run example
 ```
 
 Open <http://localhost:8081> and check play, pause, seek, quality switch,
-playback rate, video on/off and the browser console. The repo does not have
-an automated test suite yet (see Step 7 in the roadmap).
+playback rate, video on/off, the subtitle select and the browser console.
+
+The GitHub Actions workflow in `.github/workflows/checks.yml` runs the
+typecheck and `npm test` for every pull request and push to `main`.
 
 ## Code style
 
@@ -68,6 +85,18 @@ an automated test suite yet (see Step 7 in the roadmap).
 
 A maintainer will review the PR. Please reply to review comments and keep the
 branch up to date with `main`.
+
+## AI-assisted contributions
+
+AI tools are welcome. If AI tools helped with your change, say so in the
+pull request. You are responsible for the code you submit and should be able
+to explain it.
+
+## License
+
+Yume-Stream is licensed under the MIT License. By contributing, you agree
+that your contributions are licensed under the same terms (see
+[LICENSE](LICENSE)).
 
 ## Questions and ideas
 

@@ -4,6 +4,10 @@ This document describes how Yume-Stream works: the protocol, the server
 pipeline, the browser client, the quality and buffer logic, and the design
 decisions for v1. For a quick overview, see the [README](../README.md).
 
+> **Status:** Steps 0-5 are implemented (up to subtitles). Filters,
+> post-processing and screenshots (Step 6) are planned; items that describe
+> them are marked **(planned)**.
+
 ## Overview
 
 ```
@@ -20,8 +24,8 @@ decisions for v1. For a quick overview, see the [README](../README.md).
 
 - **Live, interruptable stream.** Media data is produced as it is requested.
   The stream is not a pre-cut playlist.
-- **Full control over the media.** Playback controls, quality, subtitles,
-  filters and screenshot are part of the library API.
+- **Full control over the media.** Playback controls, quality and subtitles
+  are part of the library API today. Filters and screenshot are planned.
 - **Open source.** MIT license. Small dependencies whose code we can read
   and understand.
 - **Interrupts at two scopes.**
@@ -33,13 +37,15 @@ decisions for v1. For a quick overview, see the [README](../README.md).
   stream (like a video on demand site), not a live broadcast. Each viewer
   has a separate position and a separate session schedule.
 - **Modular.** Each part (protocol, server, client, subtitles, renderer,
-  filters) is a small module with a clear job, so more can be added later.
+  and the planned filters) is a small module with a clear job, so more can be
+  added later.
 
 ## Server (`@yume-stream/server`)
 
 - Opens its own HTTP + WebSocket server (`createYumeServer`).
 - A **stream** has an ID, a main video source, a shared **rendition ladder**
-  (e.g. 1080p / 720p / 480p) and zero or more subtitle tracks.
+  (for example 180p / 240p / 360p / 1080p in the test server) and zero or
+  more subtitle tracks.
 - Subtitle tracks are local ASS/SSA, SRT or WebVTT files given to
   `createStream({ subtitles: [{ id?, label, language, file, format? }] })`.
   Files are read and validated when the stream is created (format from the
@@ -170,8 +176,8 @@ in a select (Off by default).
 - Import the package, create the client with a server URL, a stream ID
   and a canvas, then call methods such as `connect`, `play`, `pause`,
   `seek`, `setVolume`, `setPlaybackRate`, `setQuality`, `setVideoEnabled`,
-  `setSubtitleTrack`, `addFilter`, `postProcess`, `screenshot` and
-  `applySchedule`.
+  `setSubtitleTrack` and `applySchedule`. Planned (Step 6): `addFilter`,
+  `postProcess`, `screenshot`.
 - Every action is an API call with a result. The developer connects it
   to their own buttons.
 - **Transport:** WebSocket. Control messages are JSON. Media packets are
@@ -195,14 +201,15 @@ in a select (Off by default).
 - **Render:** the video renderer draws to an offscreen video canvas.
   SRT/VTT text and ASS draw to separate transparent overlay canvases. The
   frame loop copies the video canvas and at most one subtitle layer to the
-  visible canvas. The same virtual canvases are the base for Step 6 filters
-  and screenshots (post-processing on WebGPU runs before composition).
-  - WebGPU available: post-processing runs before the frame is drawn.
-  - No WebGPU: WebGL fallback. Video and subtitles work; post-processing
-    is disabled.
-- **Post-processing:** `postProcess('wgsl', ...)` takes WGSL code.
-  Built-in filters (`saturation`, `brightness`, `contrast`, ...) are in
-  the core. GLSL is not used.
+  visible canvas. The same virtual canvases are the base for the planned
+  Step 6 filters and screenshots.
+  - WebGPU available: the WebGPU renderer is used. Post-processing on WebGPU
+    before composition is planned (Step 6).
+  - No WebGPU: WebGL2 fallback. Video and subtitles work; post-processing
+    is disabled until then.
+- **Post-processing (planned, Step 6):** `postProcess('wgsl', ...)` takes
+  WGSL code. Built-in filters (`saturation`, `brightness`, `contrast`, ...)
+  are planned for the core. GLSL is not used.
 - **Subtitles:** `setSubtitleTrack(id | null)` picks a track or turns them
   off (off by default). Track data is requested once with `requestSubtitle`
   and cached; `subtitleTrackLoaded` tells when it is ready. Events:
@@ -229,9 +236,9 @@ in a select (Off by default).
     overlay canvas and the compositor copies it when it paints. Plain-text
     cues for ASS come from `Dialogue:` lines (override tags removed, drawing
     events skipped); styling stays with libass.
-- **Screenshot:** returns base64. Option `includeSubtitles` selects with or
-  without subtitles. The image is taken from the virtual-canvas inputs,
-  not from the physical canvas.
+- **Screenshot (planned, Step 6):** returns base64. Option `includeSubtitles`
+  selects with or without subtitles. The image is taken from the
+  virtual-canvas inputs, not from the physical canvas.
 - **Quality:** `setQuality(index)` picks a rendition, `setQuality('auto')`
   turns on ABR. ABR watches the media lead (received media ahead of the
   playhead): it steps down one rendition when the lead is under 1.2 s and
@@ -285,7 +292,7 @@ in a select (Off by default).
 - **Stream info:** the server sends the stream info unchanged. The client
   shows past, active and planned interrupts only if the developer asks.
 - **Controls:** volume/mute, playback rate, pause/resume, seek, rendition
-  selection, video on/off, subtitles, and filters.
+  selection, video on/off and subtitles work today. Filters are planned.
 
 ## Repository layout
 
@@ -293,10 +300,15 @@ in a select (Off by default).
 yume-stream/
 ├── README.md
 ├── LICENSE                  MIT
-├── package.json             npm workspaces
+├── package.json             npm workspaces, build/test scripts
 ├── tsconfig.base.json
+├── .github/
+│   └── workflows/checks.yml CI: typecheck and npm test on push and pull requests
 ├── docs/
-│   └── architecture.md      this document
+│   ├── architecture.md      this document
+│   └── performance.md       test and performance report
+├── scripts/
+│   └── checks/              server, audio and browser (CDP) checks, fixtures.mjs, run.mjs
 ├── packages/
 │   ├── protocol/                @yume-stream/protocol
 │   │   └── src/
@@ -350,7 +362,8 @@ yume-stream/
 - ASS/SSA via SubtitlesOctopus (app-hosted files); SRT/VTT via a built-in
   text renderer. Subtitles are timed on the main source timeline and follow
   inserts; plain-text cues are available for every format.
-- Screenshot from virtual-canvas inputs, base64 result.
+- Post-processing with WGSL in the WebGPU renderer and screenshot from
+  virtual-canvas inputs with a base64 result (planned, Step 6).
 - Packages: `@yume-stream/protocol`, `@yume-stream/server`,
   `@yume-stream/client`.
 - Out of scope for v1: HLS input/output, live sources, full Firefox/Safari

@@ -35,9 +35,10 @@ relative to one CPU thread (100% = one core) and include child processes
 (ffmpeg for the server, renderer and decoder processes for Chrome). Server
 numbers came from a child server process created with the same library and
 stream setup; browser numbers came from the example HTTPS test server
-(`examples/test-server/server.mjs --https`) on localhost. The measurement
-scripts were local scratch scripts in `media/` (gitignored; the repo does
-not have an automated test suite yet, see Step 7 in the roadmap).
+(`examples/test-server/server.mjs --https`) on localhost. The feature check
+scripts are in `scripts/checks/` and run with `npm test` (browser checks
+need Chrome). The benchmark scripts (`perf-server.mjs`, `perf-bench.mjs`)
+were local scratch scripts in `media/` (gitignored).
 
 ## Working feature checks
 
@@ -55,8 +56,11 @@ not have an automated test suite yet, see Step 7 in the roadmap).
 | `repro-clear.mjs` | Regression: clear after a sent mute does not stall | Pass (after fix) |
 | `perf-bench.mjs` | This report; browser assertions | No failures (0 errors, 0 unwanted stalls) |
 
+Check scripts are in `scripts/checks/` (see
+[CONTRIBUTING](../CONTRIBUTING.md#checks) for how to run them).
+
 The physical Android phone check for late interrupts was done separately by
-the user and was reported working; it is not part of this run.
+the maintainer and was reported working; it is not part of this run.
 
 ## Bug found and fixed
 

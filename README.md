@@ -47,7 +47,7 @@ the test server serves its files from the `libass-wasm` dev dependency. It
 listens on port 8080 (`ws://localhost:8080/ws`). Use `PORT`, `PAGE_PORT` and
 `MEDIA` environment variables to change the ports or the source file.
 
-Requirements: Node.js 20+, `ffmpeg` and `ffprobe` in `PATH` (with `libx264`
+Requirements: Node.js 24+, `ffmpeg` and `ffprobe` in `PATH` (with `libx264`
 and `libopus`), and a Chromium browser with WebCodecs. WebGPU will enable
 post-processing.
 
@@ -106,7 +106,8 @@ Machine: Intel Core i5-12500H (16 threads), 15 GB RAM, Node.js 26, ffmpeg
 - [x] **Step 4:** interrupt engine: video-level rules and session schedules.
 - [x] **Step 5:** subtitles: ASS (SubtitlesOctopus), SRT/VTT renderer, cue API.
 - [ ] **Step 6:** post-processing filters, screenshot, subtitles overlay composition.
-- [ ] **Step 7:** examples, tests, HLS support (later stage).
+- [ ] **Step 7:** examples, HLS support (later stage). Automated checks are in
+  `scripts/checks/` and run with `npm test`.
 
 ## Contributing
 
