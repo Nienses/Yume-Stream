@@ -13,6 +13,7 @@ import {
   type ClientMessage,
   type Instruction,
   type InterruptInfo,
+  type MuteInterval,
   type PacketHeader,
   type ServerMessage,
   type StreamId,
@@ -221,6 +222,21 @@ type AudioItem =
   | { kind: 'config'; description: Uint8Array; timestampUs: number }
   | { kind: 'packet'; data: Uint8Array; timestampUs: number; durationUs: number }
   | { kind: 'end' };
+
+/** Sort muted ranges by track and start, and merge overlapping ranges on the same track. */
+function mergeMutes(input: MuteInterval[]): MuteInterval[] {
+  const sorted = [...input].sort((a, b) => (a.track === b.track ? a.start - b.start : a.track < b.track ? -1 : 1));
+  const out: MuteInterval[] = [];
+  for (const mute of sorted) {
+    const last = out[out.length - 1];
+    if (last && last.track === mute.track && mute.start <= last.end + 1e-6) {
+      if (mute.end > last.end) last.end = mute.end;
+    } else {
+      out.push({ ...mute });
+    }
+  }
+  return out;
+}
 
 export class YumeStream {
   private readonly options: YumeStreamOptions;
@@ -999,6 +1015,26 @@ export class YumeStream {
    * already received stays valid; new packets use the new epoch and plan.
    */
   private onPlan(info: StreamInfo): void {
+    // A plan change can drop a mute that was already sent to this client
+    // (for example: replace/clear while the buffered media ahead of the
+    // playhead still has the gap from the old mute). Keep those buffered
+    // gaps in the mute list, clamped to the media already received, so the
+    // player still treats them as a planned mute and does not stall there.
+    const previous = this.info;
+    if (previous && previous.attributes.epoch !== info.attributes.epoch && previous.mutes.length > 0) {
+      const posUs = this.positionUs;
+      const received = { video: this.mediaEndUs.video, audio: this.mediaEndUs.audio };
+      const kept: MuteInterval[] = [...info.mutes];
+      for (const mute of previous.mutes) {
+        const startUs = Math.round(mute.start * 1_000_000);
+        const endUs = Math.min(Math.round(mute.end * 1_000_000), received[mute.track]);
+        if (endUs <= startUs || endUs <= posUs) continue;
+        kept.push({ track: mute.track, start: startUs / 1_000_000, end: endUs / 1_000_000 });
+      }
+      if (kept.length > info.mutes.length) {
+        info = { ...info, mutes: mergeMutes(kept) };
+      }
+    }
     this.info = info;
     this.currentEpoch = info.attributes.epoch;
     this.durationUs = info.attributes.duration * 1_000_000;

@@ -138,7 +138,11 @@ For a mid-stream change, `schedule` with `replace: true` replaces only
 instructions that have not started yet. A splice (`insert`) that already
 started stays in the plan so the output timeline stays continuous; past
 mutes and cuts are dropped. `cancelInstruction` on a started splice returns
-`instruction_passed`.
+`instruction_passed`. Drops are relative to the send frontier, so media
+already sent can still hold a gap from a dropped mute. The client keeps
+those buffered gaps as mute ranges (clamped to the received media, ahead of
+the playhead) when a `plan` message arrives, so the picture holds the frame
+and does not stall on the gap.
 
 Each plan change increases the **epoch** and sends an `interrupt` message
 (the added, scheduled or cancelled interrupt with status and `outputTime`).
