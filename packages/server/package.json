@@ -1,6 +1,6 @@
 {
   "name": "@yume-stream/server",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Yume-Stream Node.js server: HTTP + WebSocket stream server, ffmpeg transcoding and interrupt engine.",
   "license": "MIT",
   "type": "module",
@@ -21,6 +21,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@yume-stream/protocol": "0.0.0"
+    "@yume-stream/protocol": "0.1.0"
   }
 }

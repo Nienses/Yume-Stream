@@ -10,9 +10,7 @@ An open-source, interruptable media streaming library with a Node.js server and 
 > The API, the protocol and the behavior can change at any time.
 > Parts of this project were developed with help from AI tools.
 
-![Yume-Stream test page](docs/demo-placeholder.svg)
-
-<!-- Replace the image above with the live demo GIF when it is ready. -->
+![Yume-Stream test page](docs/demo.png)
 
 ## Why?
 
