@@ -27,6 +27,7 @@ const cutButton = document.querySelector<HTMLButtonElement>('#int-cut')!;
 const muteAudioButton = document.querySelector<HTMLButtonElement>('#int-mute-audio')!;
 const muteVideoButton = document.querySelector<HTMLButtonElement>('#int-mute-video')!;
 const clearInterruptsButton = document.querySelector<HTMLButtonElement>('#int-clear')!;
+const copyReportButton = document.querySelector<HTMLButtonElement>('#copy-report')!;
 
 // Under HTTPS the test server proxies /ws on the page's own origin.
 const WS_URL =
@@ -242,9 +243,12 @@ const stallLabels: Record<StallReason, string> = {
   decode: 'Video çözülüyor',
   unknown: 'Video bekleniyor',
 };
+let stallCount = 0;
+let stallTotalMs = 0;
 player.on('stall', (s) => {
   spinner.hidden = !s.active;
   if (s.active) {
+    stallCount++;
     spinnerText.textContent = `${stallLabels[s.reason]}…`;
     log(
       `stall start reason=${s.reason} detail="${s.detail}" ` +
@@ -252,6 +256,7 @@ player.on('stall', (s) => {
       'warn',
     );
   } else {
+    stallTotalMs += s.gapMs ?? 0;
     log(
       `stall end reason=${s.reason} gap=${s.gapMs ?? 0}ms ` +
         `pos=${s.position.toFixed(2)}s rate=${s.playbackRate}x`,
@@ -406,6 +411,169 @@ window.addEventListener('error', (event) => {
 });
 window.addEventListener('unhandledrejection', (event) => {
   log(`unhandled rejection: ${String(event.reason)}`, 'error');
+});
+
+// ---- Copy report ----
+// Plain-text report of the browser, GPU, feature support and playback numbers
+// that a tester can paste into a GitHub issue.
+function detectBrowser(): string {
+  const ua = navigator.userAgent;
+  const edge = /Edg\/([\d.]+)/.exec(ua);
+  if (edge) return `Edge ${edge[1]}`;
+  const opera = /OPR\/([\d.]+)/.exec(ua);
+  if (opera) return `Opera ${opera[1]}`;
+  const chrome = /Chrome\/([\d.]+)/.exec(ua);
+  if (chrome) return `Chrome ${chrome[1]}`;
+  const firefox = /Firefox\/([\d.]+)/.exec(ua);
+  if (firefox) return `Firefox ${firefox[1]}`;
+  const safari = /Version\/([\d.]+).*Safari\//.exec(ua);
+  if (safari) return `Safari ${safari[1]}`;
+  return 'unknown';
+}
+
+function detectOs(): string {
+  const ua = navigator.userAgent;
+  const android = /Android ([\d.]+)/.exec(ua);
+  if (android) return `Android ${android[1]}`;
+  const ios = /(?:iPhone|iPad|iPod).*?OS ([\d_]+)/.exec(ua);
+  if (ios) return `iOS ${ios[1]!.replace(/_/g, '.')}`;
+  if (/Windows NT 10/.test(ua)) return 'Windows 10/11';
+  if (/Windows NT/.test(ua)) return 'Windows';
+  const mac = /Mac OS X ([\d_.]+)/.exec(ua);
+  if (mac) return `macOS ${mac[1]!.replace(/_/g, '.')}`;
+  if (/CrOS/.test(ua)) return 'ChromeOS';
+  if (/Linux/.test(ua)) return 'Linux';
+  return navigator.platform || 'unknown';
+}
+
+function webglRenderer(): string | null {
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2') ?? probe.getContext('webgl');
+    if (!gl) return null;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const value = gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+    return typeof value === 'string' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+type AdapterInfo = {
+  vendor?: string;
+  architecture?: string;
+  device?: string;
+  description?: string;
+  isFallbackAdapter?: boolean;
+};
+
+async function webgpuAdapter(): Promise<{ supported: boolean; adapter: string | null }> {
+  const gpu = (navigator as unknown as {
+    gpu?: { requestAdapter(): Promise<{ info?: AdapterInfo } | null> };
+  }).gpu;
+  if (!gpu) return { supported: false, adapter: null };
+  try {
+    const adapter = await gpu.requestAdapter();
+    if (!adapter) return { supported: true, adapter: null };
+    const info = adapter.info ?? {};
+    const parts = [info.vendor, info.architecture, info.device, info.description].filter(
+      (part): part is string => typeof part === 'string' && part.length > 0,
+    );
+    const fallback = info.isFallbackAdapter ? ' (fallback)' : '';
+    const text = parts.length > 0 ? parts.join(' / ') : 'unknown';
+    return { supported: true, adapter: `${text}${fallback}` };
+  } catch {
+    return { supported: true, adapter: null };
+  }
+}
+
+function renditionLabel(index: number | null): string {
+  if (index === null) return '-';
+  const rendition = player.streamInfo?.attributes.renditions.find((r) => r.index === index);
+  if (!rendition) return `rendition ${index}`;
+  return `${index}: ${rendition.width}x${rendition.height} @ ${Math.round(rendition.bitrate / 1000)} kbps`;
+}
+
+async function buildReport(): Promise<string> {
+  const d = player.getDiagnostics();
+  const gpu = await webgpuAdapter();
+  const webgl = webglRenderer();
+  const memoryGb = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
+  const lines = [
+    'Yume-Stream test report',
+    `generated: ${new Date().toISOString()}`,
+    `page: ${location.protocol}//${location.host}`,
+    `browser: ${detectBrowser()}`,
+    `user-agent: ${navigator.userAgent}`,
+    `os: ${detectOs()}`,
+    `platform: ${navigator.platform || '-'}`,
+    `screen: ${screen.width}x${screen.height} dpr=${window.devicePixelRatio}`,
+    `cpu threads: ${navigator.hardwareConcurrency ?? '-'}`,
+    `memory: ${memoryGb ?? '?'} GB`,
+    `gpu (webgl): ${webgl ?? '-'}`,
+    `gpu (webgpu): ${gpu.adapter ?? (gpu.supported ? 'no adapter' : 'not supported')}`,
+    `renderer backend: ${player.backend ?? 'none'}`,
+    `webcodecs: VideoDecoder=${'VideoDecoder' in window} AudioDecoder=${'AudioDecoder' in window} VideoEncoder=${'VideoEncoder' in window}`,
+    `webgpu: available=${gpu.supported}`,
+    `secure context: ${window.isSecureContext}`,
+    `stream: demo state=${player.state}`,
+    `position: ${player.position.toFixed(2)} / ${player.duration.toFixed(2)} s`,
+    `quality: ${player.quality} (active=${renditionLabel(player.activeRendition)}, target=${renditionLabel(d.targetRendition)})`,
+    `video decode: ${d.videoDecodeMs === null ? '-' : `${d.videoDecodeMs} ms avg`}`,
+    `stalls: ${stallCount} (total ${Math.round(stallTotalMs)} ms)`,
+    `rate: ${player.playbackRate}x`,
+    `subtitles: ${player.subtitleTrack ?? 'off'}${player.subtitleTrack ? ` (loaded=${player.subtitleTrackLoaded})` : ''}`,
+    `video: ${player.videoEnabled ? 'on' : 'off'}`,
+    `diag: ${formatDiag(d)}`,
+    '',
+    'diagnostics:',
+    JSON.stringify(d, null, 2),
+  ];
+  return `${lines.join('\n')}\n`;
+}
+
+async function copyText(text: string): Promise<void> {
+  if (navigator.clipboard) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Permission denied or not a secure context: try the selection fallback.
+    }
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.top = '0';
+  area.style.left = '0';
+  area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.select();
+  const ok = document.execCommand('copy');
+  area.remove();
+  if (!ok) throw new Error('clipboard is not available');
+}
+
+// Debug hook for the browser console and tests.
+(window as unknown as { __yumeReport?: () => Promise<string> }).__yumeReport = buildReport;
+
+let reportResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+copyReportButton.addEventListener('click', async () => {
+  try {
+    const report = await buildReport();
+    await copyText(report);
+    copyReportButton.textContent = 'Copied';
+    log(`report copied (${report.length} chars)`);
+  } catch (err) {
+    copyReportButton.textContent = 'Copy failed';
+    log(`copy report failed: ${String(err)}`, 'warn');
+  }
+  if (reportResetTimer !== null) clearTimeout(reportResetTimer);
+  reportResetTimer = setTimeout(() => {
+    copyReportButton.textContent = 'Copy report';
+  }, 1600);
 });
 
 // ---- Periodic diagnostics + stall watchdog ----

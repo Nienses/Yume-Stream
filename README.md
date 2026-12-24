@@ -31,6 +31,22 @@ plan and interrupts are the core model:
 
 ## Quick start
 
+### Docker (one command)
+
+```bash
+docker build -t yume-stream . && docker run --rm -p 8080:8080 -p 8081:8081 yume-stream
+```
+
+Open <http://localhost:8081> in Chrome or Edge. The image includes Node.js
+24, ffmpeg (`libx264` + `libopus`) and Chromium, so nothing else is needed on
+the host. To run the automated checks inside the image:
+
+```bash
+docker run --rm yume-stream npm test
+```
+
+### Local
+
 ```bash
 npm install
 npm run build
@@ -46,9 +62,14 @@ the test server serves its files from the `libass-wasm` dev dependency. It
 listens on port 8080 (`ws://localhost:8080/ws`). Use `PORT`, `PAGE_PORT` and
 `MEDIA` environment variables to change the ports or the source file.
 
-Requirements: Node.js 24+, `ffmpeg` and `ffprobe` in `PATH` (with `libx264`
-and `libopus`), and a Chromium browser with WebCodecs. WebGPU will enable
-post-processing.
+The test page has a **Copy report** button. It copies a text report with the
+browser and version, OS, GPU, WebCodecs/WebGPU support, decode time, stall
+count, selected quality and diagnostics. Paste it into a GitHub issue when
+something goes wrong.
+
+Local requirements: Node.js 24+, `ffmpeg` and `ffprobe` in `PATH` (with
+`libx264` and `libopus`), and a Chromium browser with WebCodecs. WebGPU will
+enable post-processing.
 
 ## Features
 

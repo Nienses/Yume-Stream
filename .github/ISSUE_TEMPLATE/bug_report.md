@@ -30,5 +30,6 @@ What should happen instead.
 
 ## Logs and details
 
-Paste the browser console output, server logs or error messages here.
+On the example test page, press **Copy report** and paste the text here.
+Paste the browser console output, server logs or error messages here too.
 Add steps that trigger the problem on the example test page, if possible.

@@ -1,0 +1,10 @@
+.git
+.github
+.freebuff
+node_modules
+**/node_modules
+**/dist
+media
+tmp
+*.tsbuildinfo
+.env

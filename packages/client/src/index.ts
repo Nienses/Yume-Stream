@@ -188,6 +188,8 @@ export interface YumeDiagnostics {
   lastVideoFrameAgeMs: number | null;
   lastAudioDataAgeMs: number | null;
   lastRenderAgeMs: number | null;
+  /** Smoothed video decode time: submit to output frame, in milliseconds. */
+  videoDecodeMs: number | null;
   wsReadyState: number | null;
   wsBufferedAmount: number;
   audio: AudioDiagnostics;
@@ -324,6 +326,10 @@ export class YumeStream {
   private lastVideoFrameMs: number | null = null;
   private lastAudioDataMs: number | null = null;
   private lastRenderMs: number | null = null;
+  /** Decode submit times keyed by frame timestamp, for videoDecodeMs. */
+  private decodeSubmittedMs = new Map<number, number>();
+  /** Smoothed video decode time in milliseconds, or null before the first frame. */
+  private decodeMsAvg: number | null = null;
   /** When the current playing run started, used when no frame was rendered yet. */
   private playbackStartedMs: number | null = null;
   /** Media time where the current playing run started; no stall before it moves. */
@@ -562,6 +568,7 @@ export class YumeStream {
       this.videoPackets = [];
       if (this.videoDecoder && this.videoDecoder.state === 'configured') this.videoDecoder.reset();
       this.videoConfigured = false;
+      this.decodeSubmittedMs.clear();
       this.renditionEndUs = 0;
       this.mediaEndUs.video = 0;
       this.cancelQualitySwitch();
@@ -704,6 +711,7 @@ export class YumeStream {
       lastVideoFrameAgeMs: age(this.lastVideoFrameMs),
       lastAudioDataAgeMs: age(this.lastAudioDataMs),
       lastRenderAgeMs: age(this.lastRenderMs),
+      videoDecodeMs: this.decodeMsAvg === null ? null : Math.round(this.decodeMsAvg * 10) / 10,
       wsReadyState: this.transport?.readyState ?? null,
       wsBufferedAmount: this.transport?.bufferedAmount ?? 0,
       audio: this.output.diagnostics(),
@@ -1439,6 +1447,11 @@ export class YumeStream {
       if (next.timestampUs > horizonUs) break;
       if (decoder.decodeQueueSize >= MAX_DECODE_QUEUE) break;
       this.videoPackets.shift();
+      this.decodeSubmittedMs.set(next.timestampUs, performance.now());
+      if (this.decodeSubmittedMs.size > 240) {
+        const oldest = this.decodeSubmittedMs.keys().next().value;
+        if (oldest !== undefined) this.decodeSubmittedMs.delete(oldest);
+      }
       try {
         decoder.decode(
           new EncodedVideoChunk({
@@ -1472,6 +1485,12 @@ export class YumeStream {
   }
 
   private onVideoFrame(frame: VideoFrame): void {
+    const submittedAt = this.decodeSubmittedMs.get(frame.timestamp);
+    if (submittedAt !== undefined) {
+      this.decodeSubmittedMs.delete(frame.timestamp);
+      const elapsed = performance.now() - submittedAt;
+      this.decodeMsAvg = this.decodeMsAvg === null ? elapsed : this.decodeMsAvg * 0.8 + elapsed * 0.2;
+    }
     if (!this.videoOn) {
       frame.close();
       return;
@@ -1582,6 +1601,8 @@ export class YumeStream {
     this.lastVideoFrameMs = null;
     this.lastAudioDataMs = null;
     this.lastRenderMs = null;
+    this.decodeSubmittedMs.clear();
+    this.decodeMsAvg = null;
     this.mediaEndUs = { video: 0, audio: 0 };
     this.pendingRendition = false;
     this.videoConfigBusy = false;
