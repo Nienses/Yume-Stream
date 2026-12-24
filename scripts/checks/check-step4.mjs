@@ -154,7 +154,13 @@ try {
   check('future mute maps to output 32..34', muteInt && Math.abs(muteInt.outputTime - 32) < 0.02 && plan3.mutes.some((m) => m.track === 'audio' && Math.abs(m.start - 32) < 0.02 && Math.abs(m.end - 34) < 0.02), muteInt && `outputTime=${muteInt?.outputTime}`);
   check('plan update keeps earlier insert in timeline', plan3 && plan3.timeline.length === 3 && Math.abs(plan3.attributes.duration - 41.775) < 0.05);
   s1.state.playhead = 29;
-  await waitUntil(() => s1.audio.some((p) => p.epoch === 3 && p.ts >= 34_400_000), 's1 epoch 3 audio past 34s', 30000);
+  await waitUntil(
+    () =>
+      s1.audio.some((p) => p.epoch === 3 && p.ts >= 34_400_000) &&
+      s1.video.some((p) => p.epoch === 3 && p.ts >= 34_400_000),
+    's1 epoch 3 audio and video past 34s',
+    30000,
+  );
   const a3 = s1.audio.filter((p) => p.epoch === 3);
   check(
     'future mute audio has no audio packets in output 32..34',
