@@ -463,6 +463,39 @@ try {
     assInsertOn.bottom.hash === assInsertOff.bottom.hash && assInsertOn.top.hash === assInsertOff.top.hash,
   );
 
+  // ASS composition after the insert: the layer is visible on a cue and
+  // clean on a cue-less main piece (output 12 s = main 9 s), with no stale
+  // pixels left from the earlier draw or the inserted clip.
+  await seekWait(12.0, 'seek 12.0 after insert off');
+  await sleep(250);
+  const assNone12Off = { bottom: await region('bottom'), top: await region('top') };
+  await selectViaUi('en-ass');
+  await waitTrack('en-ass');
+  await seekWait(1.0, 'seek 1.0 ASS after insert');
+  const assAfterInsert = await waitUntil(
+    'ASS cue draws after insert',
+    async () => {
+      const s = await region('bottom');
+      return s.hash !== base1.bottom.hash && s.bright > base1.bottom.bright + 30 ? s : null;
+    },
+    20000,
+  );
+  check('ASS cue draws at 1.0 s with the insert plan active', !!assAfterInsert);
+  await seekWait(8.5, 'seek 8.5 ASS hidden before main return');
+  await sleep(350);
+  await seekWait(12.0, 'seek 12.0 ASS cue-less main piece');
+  const assNoCue = await snap();
+  check(
+    'no active ASS cue at output 12.0 s',
+    assNoCue?.activeCues.length === 0,
+    JSON.stringify(assNoCue?.activeCues),
+  );
+  const assNone12On = { bottom: await region('bottom'), top: await region('top') };
+  check(
+    'ASS layer is clean after the insert (canvas equals subtitles-off)',
+    assNone12On.bottom.hash === assNone12Off.bottom.hash && assNone12On.top.hash === assNone12Off.top.hash,
+  );
+
   // Clear the schedule again (seek before the insert so the started splice rule does not keep it).
   await seekWait(1.0, 'seek 1.0 before clear');
   const beforeClear = await snap();

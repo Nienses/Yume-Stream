@@ -52,6 +52,9 @@ were local scratch scripts in `media/` (gitignored).
 | `check-step3.mjs` | Ladder, manual rendition switch, shared cache, epoch 2 after seek | All pass |
 | `check-step4.mjs` | Plan engine: late insert, cut, mute, future mute, cancel, video rule add/remove, invalid instruction | All pass |
 | `cdp-step4.mjs` | Browser: late video mute holds and resumes the picture, late insert updates duration, clear, no stall or error | 18 pass |
+| `check-step5-parse.mjs` | Subtitle parsers (SRT, WebVTT, ASS) and timeline mapping | All pass |
+| `check-step5-server.mjs` | Server subtitle tracks: validation, listing, delivery, errors | All pass |
+| `cdp-step5.mjs` | Browser: subtitle tracks, SRT/VTT/ASS rendering, cue API, insert mapping, overlay composition | All pass |
 | `cdp-functional.mjs` | Browser: connect, 10 s buffer gate, 1x playback, pause/resume, quality manual/auto, rate 2x, video off/on, seek, volume, hidden tab, end and restart | 33 pass |
 | `repro-clear.mjs` | Regression: clear after a sent mute does not stall | Pass (after fix) |
 | `perf-bench.mjs` | This report; browser assertions | No failures (0 errors, 0 unwanted stalls) |

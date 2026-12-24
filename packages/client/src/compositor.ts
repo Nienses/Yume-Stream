@@ -2,12 +2,17 @@
  * Frame compositor: the video renderer draws to an offscreen video canvas,
  * subtitles are drawn on transparent overlay canvases (text and ASS have
  * separate canvases so a late ASS worker draw can not overwrite text), and
- * one copy goes to the visible canvas. Later steps add filters and
- * screenshots on the same virtual canvases.
+ * one copy goes to the visible canvas. The same layer copy can write to any
+ * 2D target, which later steps use for screenshots.
  */
 
 /** Which subtitle layer is copied onto the visible canvas. */
 export type OverlayLayer = 'none' | 'text' | 'ass';
+
+export interface ComposeOptions {
+  /** Include the selected subtitle layer. Default true. */
+  includeSubtitles?: boolean;
+}
 
 export class FrameCompositor {
   /** Render target of the WebGPU/WebGL video renderer. */
@@ -61,13 +66,44 @@ export class FrameCompositor {
   }
 
   /** Draw the video frame and the selected subtitle layer on the visible canvas. */
-  compose(overlay: OverlayLayer): void {
+  compose(overlay: OverlayLayer, options: ComposeOptions = {}): void {
     if (this.width === 0 || this.height === 0) return;
-    this.outputContext.drawImage(this.videoCanvas, 0, 0, this.width, this.height);
-    if (overlay === 'text') {
-      this.outputContext.drawImage(this.textCanvas, 0, 0, this.width, this.height);
-    } else if (overlay === 'ass') {
-      this.outputContext.drawImage(this.assCanvas, 0, 0, this.width, this.height);
+    this.drawComposed(this.outputContext, overlay, options);
+  }
+
+  /**
+   * Draw the same layers on another 2D canvas at the video size. Returns
+   * false when there is no video frame yet or the target has no 2D context.
+   */
+  composeTo(canvas: HTMLCanvasElement, overlay: OverlayLayer, options: ComposeOptions = {}): boolean {
+    if (this.width === 0 || this.height === 0) return false;
+    if (canvas.width !== this.width || canvas.height !== this.height) {
+      canvas.width = this.width;
+      canvas.height = this.height;
     }
+    const context = canvas.getContext('2d');
+    if (!context) return false;
+    this.drawComposed(context, overlay, options);
+    return true;
+  }
+
+  /** Copy the video layer, then at most one subtitle layer, onto a 2D context. */
+  private drawComposed(
+    context: CanvasRenderingContext2D,
+    overlay: OverlayLayer,
+    options: ComposeOptions,
+  ): void {
+    const layer: OverlayLayer = options.includeSubtitles === false ? 'none' : overlay;
+    context.save();
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.globalAlpha = 1;
+    context.globalCompositeOperation = 'source-over';
+    context.drawImage(this.videoCanvas, 0, 0, this.width, this.height);
+    const layerCanvas =
+      layer === 'text' ? this.textCanvas : layer === 'ass' ? this.assCanvas : null;
+    if (layerCanvas && layerCanvas.width > 0 && layerCanvas.height > 0) {
+      context.drawImage(layerCanvas, 0, 0, this.width, this.height);
+    }
+    context.restore();
   }
 }

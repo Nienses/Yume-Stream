@@ -82,6 +82,8 @@ export class SubtitleController {
   private ass: OctopusRenderer | null = null;
   private assTrackId: SubtitleTrackId | null = null;
   private lastAssTime: number | null = null;
+  /** True after SubtitlesOctopus painted for the current timeline/position. */
+  private assPainted = false;
   private lastWidth = 0;
   private lastHeight = 0;
   private octopusDrawn = false;
@@ -112,7 +114,9 @@ export class SubtitleController {
     this.recomputeOutputCues();
     this.textDirty = true;
     this.activeKey = '';
-    this.lastAssTime = null;
+    // A seek or plan change moves the ASS timeline: clear the old frame and
+    // wait for the worker to paint at the new time before showing it again.
+    this.resetAssOverlay();
   }
 
   /** Pick a track, or null to turn subtitles off. Resolves when track data is ready. */
@@ -195,6 +199,9 @@ export class SubtitleController {
       if (this.ass) {
         this.ass.resize(width, height);
         this.lastAssTime = null;
+        this.assPainted = false;
+        this.clearAssCanvas();
+        if (this.overlayState === 'ass') this.overlayState = 'none';
       }
       changed = true;
     }
@@ -231,6 +238,8 @@ export class SubtitleController {
         }
         if (this.ass && this.lastAssTime !== -1000) {
           this.lastAssTime = -1000;
+          this.assPainted = false;
+          this.clearAssCanvas();
           this.ass.setTime(-1000);
         }
         return changed;
@@ -239,6 +248,23 @@ export class SubtitleController {
         if (this.overlayState !== 'none') {
           this.overlayState = 'none';
           changed = true;
+        }
+        return changed;
+      }
+      // The ASS canvas was cleared while hidden: drop the old painted state
+      // and do not show the layer until the worker paints the main time.
+      if (this.lastAssTime === -1000 && this.overlayState !== 'none') {
+        this.overlayState = 'none';
+        changed = true;
+      }
+      if (this.lastAssTime === -1000) {
+        this.assPainted = false;
+        this.clearAssCanvas();
+      }
+      if (!this.assPainted) {
+        if (this.lastAssTime === null || Math.abs(mainTime - this.lastAssTime) >= 0.004) {
+          this.lastAssTime = mainTime;
+          this.ass.setTime(mainTime);
         }
         return changed;
       }
@@ -333,6 +359,7 @@ export class SubtitleController {
     const renderer = new OctopusRenderer(this.hooks.assCanvas, options, data.data, {
       onDraw: () => {
         if (this.ass !== renderer) return;
+        this.assPainted = true;
         this.octopusDrawn = true;
         this.hooks.onOverlayDrawn();
       },
@@ -367,14 +394,26 @@ export class SubtitleController {
       renderer.dispose();
     }
     this.assTrackId = null;
+    this.assPainted = false;
     this.lastAssTime = null;
     this.overlayState = 'none';
     this.octopusDrawn = false;
     this.clearCanvases();
   }
 
+  private resetAssOverlay(): void {
+    this.assPainted = false;
+    this.lastAssTime = null;
+    if (this.overlayState === 'ass') this.overlayState = 'none';
+    this.clearAssCanvas();
+  }
+
   private clearCanvases(): void {
     this.clearTextCanvas();
+    this.clearAssCanvas();
+  }
+
+  private clearAssCanvas(): void {
     try {
       this.hooks.assCanvas.getContext('2d')?.clearRect(
         0,

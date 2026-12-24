@@ -4,9 +4,10 @@ This document describes how Yume-Stream works: the protocol, the server
 pipeline, the browser client, the quality and buffer logic, and the design
 decisions for v1. For a quick overview, see the [README](../README.md).
 
-> **Status:** Steps 0-5 are implemented (up to subtitles). Filters,
-> post-processing and screenshots (Step 6) are planned; items that describe
-> them are marked **(planned)**.
+> **Status:** Steps 0-5 are implemented (up to subtitles). Subtitle overlay
+> composition is the first part of Step 6 and is done; filters,
+> post-processing and screenshots (Step 6) are planned, and items that
+> describe them are marked **(planned)**.
 
 ## Overview
 
@@ -200,9 +201,10 @@ in a select (Off by default).
 - **Decode:** WebCodecs (`VideoDecoder` for H.264, `AudioDecoder` for Opus).
 - **Render:** the video renderer draws to an offscreen video canvas.
   SRT/VTT text and ASS draw to separate transparent overlay canvases. The
-  frame loop copies the video canvas and at most one subtitle layer to the
-  visible canvas. The same virtual canvases are the base for the planned
-  Step 6 filters and screenshots.
+  compositor copies the video canvas and at most one subtitle layer to the
+  visible canvas; the same copy can write to another 2D canvas for a
+  snapshot. The same virtual canvases are the base for the planned Step 6
+  filters and screenshots.
   - WebGPU available: the WebGPU renderer is used. Post-processing on WebGPU
     before composition is planned (Step 6).
   - No WebGPU: WebGL2 fallback. Video and subtitles work; post-processing
@@ -233,9 +235,12 @@ in a select (Off by default).
     in `subtitles.octopus` (`scriptUrl`, `workerUrl`, `legacyWorkerUrl`,
     `fallbackFont`, `fonts`, `availableFonts`, `targetFps`); the script is
     loaded on demand. SubtitlesOctopus draws asynchronously on its own
-    overlay canvas and the compositor copies it when it paints. Plain-text
-    cues for ASS come from `Dialogue:` lines (override tags removed, drawing
-    events skipped); styling stays with libass.
+    overlay canvas and the compositor copies it when it paints. On a seek,
+    plan change, resize, track switch or an inserted clip, the ASS canvas is
+    cleared and the layer stays hidden until the worker paints for the new
+    time, so a stale subtitle frame can not appear. Plain-text cues for ASS
+    come from `Dialogue:` lines (override tags removed, drawing events
+    skipped); styling stays with libass.
 - **Screenshot (planned, Step 6):** returns base64. Option `includeSubtitles`
   selects with or without subtitles. The image is taken from the
   virtual-canvas inputs, not from the physical canvas.

@@ -104,7 +104,8 @@ Machine: Intel Core i5-12500H (16 threads), 15 GB RAM, Node.js 26, ffmpeg
 - [x] **Step 3:** playback controls (rate, video on/off), quality ladder, shared segment cache and ABR.
 - [x] **Step 4:** interrupt engine: video-level rules and session schedules.
 - [x] **Step 5:** subtitles: ASS (SubtitlesOctopus), SRT/VTT renderer, cue API.
-- [ ] **Step 6:** post-processing filters, screenshot, subtitles overlay composition.
+- [ ] **Step 6:** post-processing filters, screenshot, subtitles overlay composition
+  (subtitles overlay composition done).
 - [ ] **Step 7:** examples, HLS support (later stage). Automated checks are in
   `scripts/checks/` and run with `npm test`.
 
