@@ -8,7 +8,7 @@ spawns ffmpeg. Please report security problems privately.
 Do not open a public issue for a security problem.
 
 Use GitHub private vulnerability reporting:
-<https://github.com/RidvanKr/Yume-Stream/security/advisories/new>
+<https://github.com/Nienses/Yume-Stream/security/advisories/new>
 
 Please include:
 

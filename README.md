@@ -112,7 +112,7 @@ Machine: Intel Core i5-12500H (16 threads), 15 GB RAM, Node.js 26, ffmpeg
 
 Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup,
 tests, code style and the pull request steps. For questions and ideas, use
-[GitHub Discussions](https://github.com/RidvanKr/Yume-Stream/discussions).
+[GitHub Discussions](https://github.com/Nienses/Yume-Stream/discussions).
 To report a security problem, read [SECURITY.md](SECURITY.md). All
 participants follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 

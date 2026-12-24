@@ -100,7 +100,7 @@ that your contributions are licensed under the same terms (see
 
 ## Questions and ideas
 
-Use [GitHub Discussions](https://github.com/RidvanKr/Yume-Stream/discussions)
+Use [GitHub Discussions](https://github.com/Nienses/Yume-Stream/discussions)
 for questions, ideas and show-and-tell. Use issues for bugs and concrete
 feature requests.
 
