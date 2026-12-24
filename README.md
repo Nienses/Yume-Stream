@@ -109,6 +109,19 @@ Local requirements: Node.js 24+, `ffmpeg` and `ffprobe` in `PATH` (with
 `libx264` and `libopus`), and a Chromium browser with WebCodecs. WebGPU will
 enable post-processing.
 
+## Known limitations
+
+Yume-Stream is early development. These limits are known and not fixed yet:
+
+- **No authentication or Origin check.** The server accepts every WebSocket
+  connection and does not check the `Origin` header. Any client that can
+  reach the port can connect and play. Run the server on localhost or on a
+  trusted network. Do not expose it to the internet.
+- **No session limit.** Each connection creates a session, and the server
+  has no cap on the number of sessions and no rate limit.
+- **The server has no built-in TLS.** Use it behind a reverse proxy if you
+  need HTTPS, or the `--https` flag of the demo server for local tests.
+
 ## Features
 
 - Node.js server and browser client, TypeScript on both sides.
