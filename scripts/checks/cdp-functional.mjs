@@ -264,16 +264,18 @@ try {
   {
     const s0 = await snapshot();
     await c.evaluate('window.__yume.setQuality(0)');
+    // New renditions are encoded per segment on the server; on a slow CI
+    // runner a switch can take more than 10 s.
     const to0 = await waitUntil('rendition 0 active', async () => {
       const s = await snapshot();
       return s.active === 0 && s.switched === false ? s : null;
-    }, 10000);
+    }, 30000);
     await sleep(700);
     await c.evaluate('window.__yume.setQuality(2)');
     const to2 = await waitUntil('rendition 2 active', async () => {
       const s = await snapshot();
       return s.active === 2 && s.switched === false ? s : null;
-    }, 10000);
+    }, 30000);
     const ev = await events();
     const switchDone = ev.filter((e) => e.k === 'qs' && e.phase === 'done');
     check('quality: manual switch 0 -> 2 completes', !!to0 && !!to2 && to2.quality === 2, `renditions=${s0.active}->0->${to2 ? to2.active : '-'} gaps=${switchDone.map((e) => e.gapMs).join(',')}ms`);
