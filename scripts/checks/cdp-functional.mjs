@@ -1,33 +1,11 @@
 // Browser functional check for the client features (headless Chrome, CDP).
 // Page: the test server, https://localhost:8081 by default.
-import { spawn } from 'node:child_process';
+import { launchChrome } from './chrome.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const PORT = 9335;
 const PAGE_URL = process.argv[2] ?? process.env.PAGE_URL ?? 'https://localhost:8081/';
-const CHROME_BIN = process.env.CHROME_BIN ?? 'google-chrome-stable';
-const chrome = spawn(
-  CHROME_BIN,
-  [
-    '--headless=new', '--no-sandbox', '--disable-dev-shm-usage',
-    `--remote-debugging-port=${PORT}`, '--user-data-dir=/tmp/yume-chrome-func',
-    '--ignore-certificate-errors', '--autoplay-policy=no-user-gesture-required',
-    '--enable-unsafe-swiftshader', '--window-size=1280,1000', 'about:blank',
-  ],
-  { stdio: 'ignore' },
-);
-
-async function version() {
-  for (let i = 0; i < 50; i++) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${PORT}/json/version`);
-      if (res.ok) return await res.json();
-    } catch {}
-    await sleep(200);
-  }
-  throw new Error('Chrome did not start');
-}
-await version();
+const chrome = await launchChrome({ port: PORT, name: 'func' });
 const newTarget = async (url) =>
   (await fetch(`http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' })).json();
 const activate = async (id) => fetch(`http://127.0.0.1:${PORT}/json/activate/${id}`);

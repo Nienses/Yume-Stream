@@ -1,32 +1,10 @@
 // Browser check for mid-stream interrupts (headless Chrome, CDP).
-import { spawn } from 'node:child_process';
+import { launchChrome } from './chrome.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const PORT = 9334;
 const PAGE_URL = process.argv[2] ?? process.env.PAGE_URL ?? 'https://localhost:8081/';
-const CHROME_BIN = process.env.CHROME_BIN ?? 'google-chrome-stable';
-const chrome = spawn(
-  CHROME_BIN,
-  [
-    '--headless=new', '--no-sandbox', '--disable-dev-shm-usage',
-    `--remote-debugging-port=${PORT}`, '--user-data-dir=/tmp/yume-chrome-step4',
-    '--ignore-certificate-errors', '--autoplay-policy=no-user-gesture-required',
-    '--enable-unsafe-swiftshader', '--window-size=1280,1000', 'about:blank',
-  ],
-  { stdio: 'ignore' },
-);
-
-async function version() {
-  for (let i = 0; i < 50; i++) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${PORT}/json/version`);
-      if (res.ok) return await res.json();
-    } catch {}
-    await sleep(200);
-  }
-  throw new Error('Chrome did not start');
-}
-await version();
+const chrome = await launchChrome({ port: PORT, name: 'step4' });
 const target = await (
   await fetch(`http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(PAGE_URL)}`, { method: 'PUT' })
 ).json();

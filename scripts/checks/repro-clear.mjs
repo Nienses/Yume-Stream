@@ -1,26 +1,10 @@
 // Regression check: late video mute, then clear (replace:true) before the playhead reaches it.
-import { spawn } from 'node:child_process';
+import { launchChrome } from './chrome.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const PORT = 9336;
 const PAGE_URL = process.argv[2] ?? process.env.PAGE_URL ?? 'https://localhost:8081/';
-const CHROME_BIN = process.env.CHROME_BIN ?? 'google-chrome-stable';
-const chrome = spawn(
-  CHROME_BIN,
-  [
-    '--headless=new', '--no-sandbox', '--disable-dev-shm-usage',
-    `--remote-debugging-port=${PORT}`, '--user-data-dir=/tmp/yume-chrome-repro',
-    '--ignore-certificate-errors', '--autoplay-policy=no-user-gesture-required',
-    '--enable-unsafe-swiftshader', '--window-size=1280,1000', 'about:blank',
-  ],
-  { stdio: 'ignore' },
-);
-for (let i = 0; i < 50; i++) {
-  try {
-    if ((await fetch(`http://127.0.0.1:${PORT}/json/version`)).ok) break;
-  } catch {}
-  await sleep(200);
-}
+const chrome = await launchChrome({ port: PORT, name: 'repro' });
 const target = await (await fetch(`http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(PAGE_URL)}`, { method: 'PUT' })).json();
 await fetch(`http://127.0.0.1:${PORT}/json/activate/${target.id}`);
 const ws = new WebSocket(target.webSocketDebuggerUrl);
