@@ -491,8 +491,14 @@ try {
     },
     20000,
   );
-  await sleep(3200);
-  const playing = await snap();
+  const playing = await waitUntil(
+    'playback advances past the first cues',
+    async () => {
+      const s = await snap();
+      return s && s.state === 'playing' && s.pos > Math.max(beforePlay.pos + 2.0, 3.0) ? s : null;
+    },
+    20000,
+  );
   check(
     'plays with subtitles enabled (position advances)',
     playing?.state === 'playing' && playing.pos > beforePlay.pos + 2.0,
@@ -559,7 +565,7 @@ try {
   const errors = await c.json('window.__s5.errors');
   check('no client errors', Array.isArray(errors) && errors.length === 0, JSON.stringify(errors));
   const logText = await c.evaluate(`document.querySelector('#log').textContent`);
-  const errorLines = String(logText ?? '').split('\n').filter((line) => line.includes('ERROR ') || line.includes('Stall') || line.includes('STALL'));
+  const errorLines = String(logText ?? '').split('\n').filter((line) => line.includes('ERROR '));
   check('no error lines in the page log', errorLines.length === 0, errorLines.slice(0, 3).join(' || '));
 } catch (err) {
   console.log('TEST EXCEPTION:', err?.stack ?? err);

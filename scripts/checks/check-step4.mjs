@@ -126,8 +126,10 @@ try {
   // Move the playhead forward so the new pump sends past the insert.
   s1.state.playhead = Math.ceil(insertPiece.start);
   await waitUntil(
-    () => s1.video.some((p) => p.epoch === 2 && p.ts >= (insertPiece.end + 0.5) * 1_000_000),
-    's1 epoch 2 media past insert',
+    () =>
+      s1.video.some((p) => p.epoch === 2 && p.ts >= (insertPiece.end + 0.5) * 1_000_000) &&
+      s1.audio.some((p) => p.epoch === 2 && p.ts >= (insertPiece.end + 0.5) * 1_000_000),
+    's1 epoch 2 audio and video past insert',
     30000,
   );
   const v2 = s1.video.filter((p) => p.epoch === 2).sort((a, b) => a.ts - b.ts);
@@ -201,7 +203,13 @@ try {
   check('cut interrupt status is scheduled', cutInt && cutInt.status === 'scheduled');
 
   s2.state.playhead = Math.ceil(cutStart);
-  await waitUntil(() => s2.video.some((p) => p.epoch === 2 && p.ts >= (cutStart + 2.5) * 1_000_000), 's2 epoch 2 media past cut', 30000);
+  await waitUntil(
+    () =>
+      s2.video.some((p) => p.epoch === 2 && p.ts >= (cutStart + 2.5) * 1_000_000) &&
+      s2.audio.some((p) => p.epoch === 2 && p.ts >= (cutStart + 2.5) * 1_000_000),
+    's2 epoch 2 audio and video past cut',
+    30000,
+  );
   const s2cfg = s2.videoConfigs.filter((c) => c.epoch === 2).map((c) => c.ts);
   check(
     'cut sends video config at cut start (clip) and cut end (main)',
