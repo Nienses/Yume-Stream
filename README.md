@@ -4,6 +4,7 @@ An open-source, interruptable media streaming library with a Node.js server and 
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Status: early development](https://img.shields.io/badge/status-early%20development-orange.svg)](#roadmap)
+[![Checks](https://github.com/Nienses/Yume-Stream/actions/workflows/checks.yml/badge.svg)](https://github.com/Nienses/Yume-Stream/actions/workflows/checks.yml)
 
 > **Early development.** Yume-Stream is not ready for use as a product yet.
 > The API, the protocol and the behavior can change at any time.
