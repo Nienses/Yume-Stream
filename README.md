@@ -33,17 +33,55 @@ plan and interrupts are the core model:
 
 ### Docker (one command)
 
-```bash
-docker build -t yume-stream . && docker run --rm -p 8080:8080 -p 8081:8081 yume-stream
-```
+New to Docker? These steps do the whole setup.
 
-Open <http://localhost:8081> in Chrome or Edge. The image includes Node.js
-24, ffmpeg (`libx264` + `libopus`) and Chromium, so nothing else is needed on
-the host. To run the automated checks inside the image:
+1. **Install Docker.** On Windows and macOS, install
+   [Docker Desktop](https://www.docker.com/products/docker-desktop/) and
+   start it. On Linux, install Docker Engine and add your user to the
+   `docker` group. To check that it works, run:
 
-```bash
-docker run --rm yume-stream npm test
-```
+   ```bash
+   docker --version
+   ```
+
+   On Linux, a `permission denied` error on `docker` means the group change
+   is not active yet. Log out and log in again.
+
+2. **Get the code.** Clone the repository and go into its folder:
+
+   ```bash
+   git clone https://github.com/Nienses/Yume-Stream.git
+   cd Yume-Stream
+   ```
+
+3. **Build the image and start the test server.** Run this in the project
+   folder:
+
+   ```bash
+   docker build -t yume-stream . && docker run --rm -p 8080:8080 -p 8081:8081 yume-stream
+   ```
+
+   The first build downloads the base image and the packages, so it can take
+   a few minutes. Later builds use the cache. The run command keeps the
+   terminal busy while the server runs.
+
+4. **Open the test page.** In Chrome or Edge, open
+   <http://localhost:8081>. The page connects to port 8080. Press play, and
+   use the interrupt and subtitle buttons to try the stream.
+
+5. **Stop the server.** Press `Ctrl+C` in the terminal. The container is
+   removed when it stops.
+
+6. **Run the automated checks (optional).** With the image built, this
+   starts a container, runs the checks and removes the container:
+
+   ```bash
+   docker run --rm yume-stream npm test
+   ```
+
+The image includes Node.js 24, ffmpeg (`libx264` + `libopus`) and Chromium,
+so nothing else is needed on the host. The test server creates the test
+videos and subtitles in `media/` inside the container on the first run.
 
 ### Local
 
