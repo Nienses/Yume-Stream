@@ -106,9 +106,9 @@ browser and version, OS, GPU, WebCodecs/WebGPU support, decode time, stall
 count, selected quality, filter, subtitles and diagnostics. Paste it into a
 GitHub issue when something goes wrong.
 
-The filter select shows grayscale, sepia, invert and blur on the video only;
-subtitles stay unfiltered. The two screenshot buttons save a PNG with or
-without the selected subtitles.
+The filter select shows grayscale, sepia, invert, blur and saturation on the
+video only; subtitles stay unfiltered. The two screenshot buttons save a PNG
+with or without the selected subtitles.
 
 Local requirements: Node.js 24+, `ffmpeg` and `ffprobe` in `PATH` (with
 `libx264` and `libopus`), and a Chromium browser with WebCodecs. WebGPU is
@@ -146,9 +146,16 @@ Yume-Stream is early development. These limits are known and not fixed yet:
   (`setSubtitleTrack`), and a timed text cue API (`getSubtitleCues`,
   `getActiveCues`, `cue` event). Subtitles follow the main source timeline
   through inserted clips.
-- Video filters (grayscale, sepia, invert, blur) run in the renderer
-  (WebGPU WGSL, WebGL2 fallback) before the subtitle overlay, so subtitles
-  stay unfiltered.
+- Video filters (grayscale, sepia, invert, blur, saturation with adjustable
+  strength) run in the renderer (WebGPU WGSL, WebGL2 fallback) before the
+  subtitle overlay, so subtitles stay unfiltered.
+- External GPU effects (`setGpuEffect`): a WebGPU-only multi-pass WGSL chain
+  (for example an Anime4K upscaler) runs before the built-in filter. Its
+  output size sets the video canvas size, so the picture, subtitles and
+  screenshot follow it (for example 1080p to 4K). On the WebGL2 fallback the
+  client logs a warning and skips the effect; built-in filters still work.
+- Diagnostics include the effect name, output size, GPU time, skipped frames
+  and completed GPU frames.
 - `screenshot({ includeSubtitles })` returns a PNG blob of the current frame
   with or without the selected subtitles. The filter is always included.
 - Playback keeps running in a hidden tab (Worker timer).

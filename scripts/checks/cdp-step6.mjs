@@ -169,14 +169,16 @@ await c.evaluate(`(() => {
   }
 
   function channelSpread(s) {
-    let max = 0, r = 0, g = 0, b = 0;
+    let max = 0, sum = 0, r = 0, g = 0, b = 0;
     const n = s.length / 3;
     for (let i = 0; i < s.length; i += 3) {
       const R = s[i], G = s[i + 1], B = s[i + 2];
       max = Math.max(max, Math.abs(R - G), Math.abs(G - B), Math.abs(R - B));
+      sum += Math.max(Math.abs(R - G), Math.abs(G - B), Math.abs(R - B));
       r += R; g += G; b += B;
     }
-    return { max, r: +(r / n).toFixed(2), g: +(g / n).toFixed(2), b: +(b / n).toFixed(2) };
+    const chroma = sum / n;
+    return { max, chroma: +chroma.toFixed(2), r: +(r / n).toFixed(2), g: +(g / n).toFixed(2), b: +(b / n).toFixed(2) };
   }
 
   window.__s6 = {
@@ -316,8 +318,8 @@ try {
   );
   const filterOptions = await c.json(`Array.from(document.querySelectorAll('#filter option')).map((o) => o.value)`);
   check(
-    'page filter select lists none, grayscale, sepia, invert, blur',
-    JSON.stringify(filterOptions) === JSON.stringify(['none', 'grayscale', 'sepia', 'invert', 'blur']),
+    'page filter select lists none, grayscale, sepia, invert, blur, saturation',
+    JSON.stringify(filterOptions) === JSON.stringify(['none', 'grayscale', 'sepia', 'invert', 'blur', 'saturation']),
     JSON.stringify(filterOptions),
   );
   const shotButtons = await c.json(
@@ -345,6 +347,7 @@ try {
   const base = await c.json('window.__s6.setRef()');
   const info = await c.json('window.__s6.info()');
   check('baseline frame has detail for the blur check', base && base.mid.grad > 0 && base.all.grad > 0, base && `grad mid=${base.mid.grad} all=${base.all.grad}`);
+  const baseSpread = await c.json('window.__s6.spread()');
 
   const invalid = await c.evaluate(
     `(() => { try { window.__yume.setFilter('sketch'); return 'no error'; } catch (e) { return String(e && e.message ? e.message : e); } })()`,
@@ -353,6 +356,14 @@ try {
     'setFilter throws on an unknown name',
     typeof invalid === 'string' && invalid.includes('Unknown video filter'),
     String(invalid),
+  );
+  const badStrength = await c.evaluate(
+    `(() => { try { window.__yume.setFilter('saturation', { strength: -1 }); return 'no error'; } catch (e) { return String(e && e.message ? e.message : e); } })()`,
+  );
+  check(
+    'setFilter throws on a negative strength',
+    typeof badStrength === 'string' && badStrength.includes('Filter strength'),
+    String(badStrength),
   );
   const afterInvalid = await snap();
   check('unknown filter leaves the current filter unchanged', afterInvalid?.filter === 'none');
@@ -403,6 +414,19 @@ try {
     return s && s.r > s.g + 2 && s.g > s.b + 2 ? s : null;
   }, 5000);
   check('sepia warms the frame (mean R > G > B)', !!sepia, sepia && `r=${sepia.r} g=${sepia.g} b=${sepia.b}`);
+
+  // 5b. Saturation increases the color spread
+  await selectFilter('saturation');
+  await waitFilter('saturation');
+  const sat = await waitUntil('saturated frame drawn', async () => {
+    const s = await c.json('window.__s6.spread()');
+    return s && baseSpread && s.chroma > baseSpread.chroma * 1.1 ? s : null;
+  }, 5000);
+  check(
+    'saturation boosts color difference',
+    !!sat,
+    sat && baseSpread && `chroma ${baseSpread.chroma} -> ${sat.chroma}`,
+  );
 
   // 6. Blur lowers neighbor differences
   await selectFilter('blur');

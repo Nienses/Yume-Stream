@@ -176,7 +176,8 @@ in a select (Off by default), has a filter select and two screenshot buttons
 - Import the package, create the client with a server URL, a stream ID
   and a canvas, then call methods such as `connect`, `play`, `pause`,
   `seek`, `setVolume`, `setPlaybackRate`, `setQuality`, `setVideoEnabled`,
-  `setFilter`, `screenshot`, `setSubtitleTrack` and `applySchedule`.
+  `setFilter`, `setGpuEffect`, `screenshot`, `setSubtitleTrack` and
+  `applySchedule`.
 - Every action is an API call with a result. The developer connects it
   to their own buttons.
 - **Transport:** WebSocket. Control messages are JSON. Media packets are
@@ -203,16 +204,37 @@ in a select (Off by default), has a filter select and two screenshot buttons
   visible canvas; the same copy can write to another 2D canvas for a
   screenshot. Because the filter runs in the video renderer, it applies to
   the video image only and never to the subtitle layer.
-  - WebGPU available: the WebGPU renderer is used. The filters run in the
-    WGSL fragment shader before composition.
+  - WebGPU available: the WebGPU renderer is used. An optional external GPU
+    effect runs first, then the filter runs in the WGSL fragment shader
+    before composition.
   - No WebGPU: WebGL2 fallback. The same filters run in the GLSL fragment
-    shader.
-- **Filters:** `setFilter(name)` selects `'none'`, `'grayscale'`, `'sepia'`,
-  `'invert'` or `'blur'`; `filter` returns the current name and the
-  diagnostics carry it. The blur radius follows the frame height, so it
-  looks the same at every rendition. A filter change redraws the current
-  frame, also while paused. Order is fixed: filter the video, then draw the
-  subtitle overlay on top, so subtitles are not filtered.
+    shader; external GPU effects are skipped.
+- **Filters:** `setFilter(name, options?)` selects `'none'`, `'grayscale'`,
+  `'sepia'`, `'invert'`, `'blur'` or `'saturation'`; `filter` returns the
+  current name and the diagnostics carry it. `options.strength` scales the
+  filter: for saturation 0 = grayscale, 1 = unchanged, above 1 = stronger
+  colors (default 1.5); for blur it multiplies the radius; other filters
+  ignore it. A negative or non-finite strength throws. The blur radius
+  follows the frame height, so it looks the same at every rendition. A
+  filter change redraws the current frame, also while paused. Order is
+  fixed: effect and filter on the video, then the subtitle overlay on top,
+  so subtitles are not filtered.
+- **External GPU effects (WebGPU only):** `setGpuEffect(descriptor | null)`
+  runs a multi-pass WGSL chain for each frame, for example an Anime4K
+  upscaler. The descriptor has `name`, an optional `outputSize` and
+  `create(context)`, which returns a pipeline with `pass(encoder)`,
+  `getOutputTexture()` and an optional `destroy()`. The context gives the
+  device, an rgba16float `inputTexture` with the current frame, `inputSize`
+  and `outputSize`. The output texture size becomes the render output size,
+  so the video canvas, the compositor, subtitle overlay and screenshot all
+  follow it (for example 3840x2160 from a 1080p rendition). The built-in
+  filter runs after the effect. On the WebGL2 fallback `setGpuEffect` logs
+  one warning and keeps the normal video size. Up to two effect frames may
+  be in flight; a frame that arrives while the GPU is still busy is dropped
+  (the player keeps the audio clock). Diagnostics report `gpuEffect`,
+  `gpuEffectActive`, `outputWidth`, `outputHeight`, `gpuRenderMs` (smoothed
+  time from submit to GPU completion, including the queue),
+  `gpuSkippedFrames` and `gpuFrames` (frames finished on the GPU).
 - **Subtitles:** `setSubtitleTrack(id | null)` picks a track or turns them
   off (off by default). Track data is requested once with `requestSubtitle`
   and cached; `subtitleTrackLoaded` tells when it is ready. Events:
@@ -372,8 +394,9 @@ yume-stream/
   text renderer. Subtitles are timed on the main source timeline and follow
   inserts; plain-text cues are available for every format.
 - Post-processing filters in the video renderer (WGSL on WebGPU, GLSL on
-  WebGL2) before the subtitle overlay; screenshot from virtual-canvas
-  inputs as a Blob, with or without subtitles.
+  WebGL2) before the subtitle overlay, and optional multi-pass external GPU
+  effects on WebGPU (output size sets the canvas size); screenshot from
+  virtual-canvas inputs as a Blob, with or without subtitles.
 - Packages: `@yume-stream/protocol`, `@yume-stream/server`,
   `@yume-stream/client`.
 - Out of scope for v1: HLS input/output, live sources, full Firefox/Safari

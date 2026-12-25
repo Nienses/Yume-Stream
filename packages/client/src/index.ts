@@ -23,16 +23,33 @@ import {
 import { AbrController } from './abr.js';
 import { AudioOutput, type AudioDiagnostics } from './audio.js';
 import { FrameCompositor } from './compositor.js';
-import { isVideoFilterId, type VideoFilterId } from './filters.js';
-import { createRenderer, type FrameRenderer, type RenderBackend } from './renderer.js';
+import {
+  DEFAULT_FILTER_STRENGTH,
+  isVideoFilterId,
+  type FilterOptions,
+  type VideoFilterId,
+} from './filters.js';
+import {
+  createRenderer,
+  type FrameRenderer,
+  type GpuEffectDescriptor,
+  type RenderBackend,
+} from './renderer.js';
 import { SubtitleController, type SubtitleCueEvent, type SubtitleTrackEvent } from './subtitle-controller.js';
 import type { OctopusOptions } from './subtitle-octopus.js';
 import type { SubtitleCue } from './subtitle-parse.js';
 import type { SubtitleStyle } from './subtitle-render.js';
 import { StreamTransport } from './transport.js';
 
-export type { RenderBackend } from './renderer.js';
-export type { VideoFilterId } from './filters.js';
+export type {
+  RenderBackend,
+  RendererStats,
+  GpuEffectContext,
+  GpuEffectDescriptor,
+  GpuEffectPipeline,
+  Size,
+} from './renderer.js';
+export type { FilterOptions, VideoFilterId } from './filters.js';
 export type { AudioDiagnostics } from './audio.js';
 export type { SubtitleTrackEvent, SubtitleCueEvent } from './subtitle-controller.js';
 export type { OctopusOptions } from './subtitle-octopus.js';
@@ -178,6 +195,19 @@ export interface YumeDiagnostics {
   videoEnabled: boolean;
   /** Active post-processing filter. */
   filter: VideoFilterId;
+  /** External GPU effect name, or null when none is set. */
+  gpuEffect: string | null;
+  /** True while the external GPU effect runs (WebGPU only). */
+  gpuEffectActive: boolean;
+  /** Current render output size (video canvas) in pixels. */
+  outputWidth: number;
+  outputHeight: number;
+  /** Smoothed GPU time per drawn frame, in milliseconds, or null. */
+  gpuRenderMs: number | null;
+  /** Frames skipped because the GPU was still busy with the previous frame. */
+  gpuSkippedFrames: number;
+  /** Frames finished on the GPU (WebGPU only). */
+  gpuFrames: number;
   rate: number;
   videoConfigured: boolean;
   audioConfigured: boolean;
@@ -292,6 +322,10 @@ export class YumeStream {
   private subtitleVisualDirty = false;
   /** Active video filter; applies to video frames only, never to subtitles. */
   private videoFilter: VideoFilterId = 'none';
+  /** Active filter strength (see FilterOptions.strength). */
+  private filterStrengthValue = 1;
+  /** External GPU effect chain (WebGPU only). */
+  private gpuEffect: GpuEffectDescriptor | null = null;
   /** True after a filter change, so the current frame is drawn again. */
   private filterDirty = false;
 
@@ -431,7 +465,8 @@ export class YumeStream {
       }),
     });
     this.renderer = await createRenderer(compositor.videoCanvas);
-    this.renderer.setFilter(this.videoFilter);
+    this.renderer.setFilter(this.videoFilter, { strength: this.filterStrengthValue });
+    this.renderer.setGpuEffect(this.gpuEffect);
 
     const transport = new StreamTransport(this.options.url, {
       onMessage: (message) => this.onMessage(message),
@@ -618,16 +653,58 @@ export class YumeStream {
 
   /**
    * Set a post-processing filter on the video image: 'none', 'grayscale',
-   * 'sepia', 'invert' or 'blur'. The filter runs in the video renderer,
-   * before the subtitle overlay, so subtitles are not filtered. Throws on an
-   * unknown filter name.
+   * 'sepia', 'invert', 'blur' or 'saturation'. The filter runs in the video
+   * renderer, before the subtitle overlay, so subtitles are not filtered.
+   * `options.strength` tunes filters that support it (saturation, blur).
+   * Throws on an unknown filter name or a bad strength.
    */
-  setFilter(filter: VideoFilterId): void {
+  setFilter(filter: VideoFilterId, options: FilterOptions = {}): void {
     if (!isVideoFilterId(filter)) throw new Error(`Unknown video filter: ${String(filter)}`);
-    if (this.videoFilter === filter) return;
+    const strength = options.strength ?? DEFAULT_FILTER_STRENGTH[filter];
+    if (typeof strength !== 'number' || !Number.isFinite(strength) || strength < 0) {
+      throw new Error(`Filter strength must be a non-negative number, got: ${String(options.strength)}`);
+    }
+    if (this.videoFilter === filter && this.filterStrengthValue === strength) return;
     this.videoFilter = filter;
+    this.filterStrengthValue = strength;
     this.filterDirty = true;
-    this.renderer?.setFilter(filter);
+    this.renderer?.setFilter(filter, { strength });
+  }
+
+  /**
+   * Set or clear an external GPU effect chain (for example an Anime4K
+   * upscaler). The effect runs on the WebGPU renderer only; the effect
+   * output size (for example 3840x2160) becomes the render output size,
+   * including subtitles and screenshots. On the WebGL2 fallback the renderer
+   * logs a warning and skips the effect; built-in filters still work.
+   * Pass null to remove the effect.
+   */
+  setGpuEffect(effect: GpuEffectDescriptor | null): void {
+    if (effect) {
+      if (typeof effect.name !== 'string' || effect.name.length === 0) {
+        throw new Error('A GPU effect needs a name');
+      }
+      if (typeof effect.create !== 'function') {
+        throw new Error(`GPU effect "${effect.name}" needs a create() function`);
+      }
+      const size = effect.outputSize;
+      if (
+        size &&
+        (!Number.isFinite(size.width) || !Number.isFinite(size.height) ||
+          size.width < 1 || size.height < 1)
+      ) {
+        throw new Error(`GPU effect "${effect.name}" has an invalid output size`);
+      }
+    }
+    if (this.gpuEffect === effect) return;
+    this.gpuEffect = effect;
+    this.filterDirty = true;
+    this.renderer?.setGpuEffect(effect);
+  }
+
+  /** Name of the external GPU effect, or null when none is set. */
+  get effect(): string | null {
+    return this.gpuEffect?.name ?? null;
   }
 
   /** Current video filter. */
@@ -741,6 +818,7 @@ export class YumeStream {
     const nowMs = performance.now();
     const age = (ms: number | null): number | null => (ms === null ? null : Math.round(nowMs - ms));
     const posUs = this.positionUs;
+    const rendererStats = this.renderer?.getStats();
     return {
       nowMs: Math.round(nowMs),
       state: this.playbackState,
@@ -752,6 +830,16 @@ export class YumeStream {
       targetRendition: this.targetRendition,
       videoEnabled: this.videoOn,
       filter: this.videoFilter,
+      gpuEffect: rendererStats?.effect ?? this.gpuEffect?.name ?? null,
+      gpuEffectActive: rendererStats?.effectActive ?? false,
+      outputWidth: rendererStats?.outputWidth ?? 0,
+      outputHeight: rendererStats?.outputHeight ?? 0,
+      gpuRenderMs:
+        rendererStats?.gpuMs === null || rendererStats?.gpuMs === undefined
+          ? null
+          : Math.round(rendererStats.gpuMs * 10) / 10,
+      gpuSkippedFrames: rendererStats?.skippedFrames ?? 0,
+      gpuFrames: rendererStats?.completedFrames ?? 0,
       rate: this.playbackRateValue,
       videoConfigured: this.videoConfigured,
       audioConfigured: this.audioConfigured,
@@ -1915,15 +2003,22 @@ export class YumeStream {
     if ((frameChanged || this.filterDirty) && this.renderer) {
       let renderNowMs: number | null = null;
       try {
-        this.renderer.render(chosen.frame);
-        this.filterDirty = false;
-        this.videoDirty = true;
+        const drawn = this.renderer.render(chosen.frame);
+        if (drawn) {
+          this.filterDirty = false;
+          this.videoDirty = true;
+        } else {
+          // The GPU is still busy: keep the redraw flag so the same frame is
+          // tried again on the next animation frame.
+          this.filterDirty = true;
+        }
         renderNowMs = performance.now();
         if (frameChanged) {
           const previousRenderMs = this.lastRenderMs;
           this.lastRenderMs = renderNowMs;
           const activeSwitch = this.activeQualitySwitch;
           if (
+            drawn &&
             activeSwitch &&
             activeSwitch.phase !== 'pending' &&
             (activeSwitch.timeUs === null || chosen.tsUs >= activeSwitch.timeUs)
@@ -1961,9 +2056,10 @@ export class YumeStream {
     const rendered = this.renderedFrame;
     if (!rendered || !this.renderer || !this.filterDirty) return;
     try {
-      this.renderer.render(rendered.frame);
-      this.filterDirty = false;
-      this.videoDirty = true;
+      if (this.renderer.render(rendered.frame)) {
+        this.filterDirty = false;
+        this.videoDirty = true;
+      }
     } catch (err) {
       this.emit('error', err instanceof Error ? err : new Error(String(err)));
     }
