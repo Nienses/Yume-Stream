@@ -19,7 +19,13 @@ const nodeChecks = [
   'check-step5-parse.mjs',
   'check-step5-server.mjs',
 ];
-const browserChecks = ['cdp-functional.mjs', 'cdp-step4.mjs', 'repro-clear.mjs', 'cdp-step5.mjs'];
+const browserChecks = [
+  'cdp-functional.mjs',
+  'cdp-step4.mjs',
+  'repro-clear.mjs',
+  'cdp-step5.mjs',
+  'cdp-step6.mjs',
+];
 
 function runCheck(file, env = process.env, timeoutMs = 240000) {
   return new Promise((resolve) => {

@@ -7,7 +7,12 @@
  * browser console (vConsole on mobile) and the test server's /diag endpoint.
  */
 
-import { YumeStream, type StallReason, type YumeDiagnostics } from '@yume-stream/client';
+import {
+  YumeStream,
+  type StallReason,
+  type VideoFilterId,
+  type YumeDiagnostics,
+} from '@yume-stream/client';
 
 const canvas = document.querySelector<HTMLCanvasElement>('#video')!;
 const playButton = document.querySelector<HTMLButtonElement>('#play')!;
@@ -17,6 +22,7 @@ const volumeSlider = document.querySelector<HTMLInputElement>('#volume')!;
 const qualitySelect = document.querySelector<HTMLSelectElement>('#quality')!;
 const subtitlesSelect = document.querySelector<HTMLSelectElement>('#subtitles')!;
 const rateSelect = document.querySelector<HTMLSelectElement>('#rate')!;
+const filterSelect = document.querySelector<HTMLSelectElement>('#filter')!;
 const videoCheckbox = document.querySelector<HTMLInputElement>('#video-enabled')!;
 const statusLabel = document.querySelector<HTMLParagraphElement>('#status')!;
 const logBox = document.querySelector<HTMLPreElement>('#log')!;
@@ -28,6 +34,8 @@ const muteAudioButton = document.querySelector<HTMLButtonElement>('#int-mute-aud
 const muteVideoButton = document.querySelector<HTMLButtonElement>('#int-mute-video')!;
 const clearInterruptsButton = document.querySelector<HTMLButtonElement>('#int-clear')!;
 const copyReportButton = document.querySelector<HTMLButtonElement>('#copy-report')!;
+const screenshotButton = document.querySelector<HTMLButtonElement>('#screenshot')!;
+const screenshotSubsButton = document.querySelector<HTMLButtonElement>('#screenshot-subs')!;
 
 // Under HTTPS the test server proxies /ws on the page's own origin.
 const WS_URL =
@@ -156,7 +164,7 @@ function updateStatus(): void {
   const quality = player.quality;
   statusLabel.textContent =
     `state: ${state} · renderer: ${backend} · rendition: ${rendition} · quality: ${quality} · ` +
-    `subtitles: ${player.subtitleTrack ?? 'off'} · rate: ${player.playbackRate}x · ` +
+    `subtitles: ${player.subtitleTrack ?? 'off'} · filter: ${player.filter} · rate: ${player.playbackRate}x · ` +
     `video: ${player.videoEnabled ? 'on' : 'off'} · stream: demo`;
   playButton.textContent = state === 'playing' ? 'Pause' : state === 'ended' ? 'Restart' : 'Play';
 }
@@ -354,6 +362,55 @@ videoCheckbox.addEventListener('change', () => {
   updateStatus();
 });
 
+filterSelect.addEventListener('change', () => {
+  const filter = filterSelect.value as VideoFilterId;
+  try {
+    player.setFilter(filter);
+    log(`filter -> ${filter}`);
+  } catch (err) {
+    log(`setFilter failed: ${String(err)}`, 'warn');
+  }
+  updateStatus();
+});
+
+// ---- Screenshots ----
+// The filter is always in the image. The first button adds the selected
+// subtitle layer, the second saves the clean video.
+async function takeScreenshot(includeSubtitles: boolean, button: HTMLButtonElement): Promise<void> {
+  const label = button.textContent ?? '';
+  try {
+    const blob = await player.screenshot({ includeSubtitles });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = includeSubtitles
+      ? 'yume-screenshot-subtitles.png'
+      : 'yume-screenshot.png';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    button.textContent = 'Saved';
+    log(
+      `screenshot${includeSubtitles ? ' (with subtitles)' : ''} filter=${player.filter} ` +
+        `at ${player.position.toFixed(2)}s (${blob.size} bytes, ${blob.type})`,
+    );
+  } catch (err) {
+    button.textContent = 'Failed';
+    log(`screenshot failed: ${String(err)}`, 'warn');
+  }
+  setTimeout(() => {
+    button.textContent = label;
+  }, 1600);
+}
+
+screenshotButton.addEventListener('click', () => {
+  void takeScreenshot(false, screenshotButton);
+});
+screenshotSubsButton.addEventListener('click', () => {
+  void takeScreenshot(true, screenshotSubsButton);
+});
+
 // ---- Interrupt demo buttons (session schedule, source "clip") ----
 // Each button replaces the session schedule with one instruction just ahead
 // of the current position, so the plan change starts at once.
@@ -522,6 +579,7 @@ async function buildReport(): Promise<string> {
     `video decode: ${d.videoDecodeMs === null ? '-' : `${d.videoDecodeMs} ms avg`}`,
     `stalls: ${stallCount} (total ${Math.round(stallTotalMs)} ms)`,
     `rate: ${player.playbackRate}x`,
+    `filter: ${player.filter}`,
     `subtitles: ${player.subtitleTrack ?? 'off'}${player.subtitleTrack ? ` (loaded=${player.subtitleTrackLoaded})` : ''}`,
     `video: ${player.videoEnabled ? 'on' : 'off'}`,
     `diag: ${formatDiag(d)}`,

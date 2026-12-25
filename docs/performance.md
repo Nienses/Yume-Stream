@@ -55,6 +55,7 @@ were local scratch scripts in `media/` (gitignored).
 | `check-step5-parse.mjs` | Subtitle parsers (SRT, WebVTT, ASS) and timeline mapping | All pass |
 | `check-step5-server.mjs` | Server subtitle tracks: validation, listing, delivery, errors | All pass |
 | `cdp-step5.mjs` | Browser: subtitle tracks, SRT/VTT/ASS rendering, cue API, insert mapping, overlay composition | All pass |
+| `cdp-step6.mjs` | Browser: video filters (grayscale, sepia, invert, blur), subtitle order, paused redraw, screenshots with/without subtitles | All pass |
 | `cdp-functional.mjs` | Browser: connect, 10 s buffer gate, 1x playback, pause/resume, quality manual/auto, rate 2x, video off/on, seek, volume, hidden tab, end and restart | 33 pass |
 | `repro-clear.mjs` | Regression: clear after a sent mute does not stall | Pass (after fix) |
 | `perf-bench.mjs` | This report; browser assertions | No failures (0 errors, 0 unwanted stalls) |

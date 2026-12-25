@@ -49,14 +49,16 @@ For a quick check without a browser:
 npm run test:server
 ```
 
-For changes to playback, UI or subtitles, also try the example page:
+For changes to playback, UI, subtitles, filters or screenshots, also try the
+example page:
 
 ```bash
 npm run example
 ```
 
 Open <http://localhost:8081> and check play, pause, seek, quality switch,
-playback rate, video on/off, the subtitle select and the browser console.
+playback rate, video on/off, the subtitle and filter selects, the screenshot
+buttons and the browser console.
 
 The GitHub Actions workflow in `.github/workflows/checks.yml` runs the
 typecheck and `npm test` for every pull request and push to `main`.

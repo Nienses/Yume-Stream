@@ -23,8 +23,8 @@ plan and interrupts are the core model:
 - **Two scopes.** A rule on the stream applies to every viewer. A session
   instruction changes only one viewer.
 - **Media control in the player API.** Quality with ABR, pitch-preserving
-  playback rate and subtitles (ASS, SRT, WebVTT) work today. Filters and
-  screenshot are planned.
+  playback rate, subtitles (ASS, SRT, WebVTT), video filters and screenshot
+  work today.
 - **No MSE or fMP4.** The server sends packets over WebSocket and the client
   decodes them with WebCodecs (H.264 + Opus). Each viewer has their own
   position; sessions share one encode cache per stream.
@@ -67,7 +67,8 @@ New to Docker? These steps do the whole setup.
 
 4. **Open the test page.** In Chrome or Edge, open
    <http://localhost:8081>. The page connects to port 8080. Press play, and
-   use the interrupt and subtitle buttons to try the stream.
+   try the interrupt buttons, the subtitle and filter selects and the
+   screenshot buttons.
 
 5. **Stop the server.** Press `Ctrl+C` in the terminal. The container is
    removed when it stops.
@@ -102,12 +103,17 @@ listens on port 8080 (`ws://localhost:8080/ws`). Use `PORT`, `PAGE_PORT` and
 
 The test page has a **Copy report** button. It copies a text report with the
 browser and version, OS, GPU, WebCodecs/WebGPU support, decode time, stall
-count, selected quality and diagnostics. Paste it into a GitHub issue when
-something goes wrong.
+count, selected quality, filter, subtitles and diagnostics. Paste it into a
+GitHub issue when something goes wrong.
+
+The filter select shows grayscale, sepia, invert and blur on the video only;
+subtitles stay unfiltered. The two screenshot buttons save a PNG with or
+without the selected subtitles.
 
 Local requirements: Node.js 24+, `ffmpeg` and `ffprobe` in `PATH` (with
-`libx264` and `libopus`), and a Chromium browser with WebCodecs. WebGPU will
-enable post-processing.
+`libx264` and `libopus`), and a Chromium browser with WebCodecs. WebGPU is
+used when it is available; otherwise the client uses WebGL2. Both run the
+video filters.
 
 ## Known limitations
 
@@ -140,6 +146,11 @@ Yume-Stream is early development. These limits are known and not fixed yet:
   (`setSubtitleTrack`), and a timed text cue API (`getSubtitleCues`,
   `getActiveCues`, `cue` event). Subtitles follow the main source timeline
   through inserted clips.
+- Video filters (grayscale, sepia, invert, blur) run in the renderer
+  (WebGPU WGSL, WebGL2 fallback) before the subtitle overlay, so subtitles
+  stay unfiltered.
+- `screenshot({ includeSubtitles })` returns a PNG blob of the current frame
+  with or without the selected subtitles. The filter is always included.
 - Playback keeps running in a hidden tab (Worker timer).
 - See [docs/architecture.md](docs/architecture.md) for how it works.
 
@@ -161,11 +172,6 @@ Machine: Intel Core i5-12500H (16 threads), 15 GB RAM, Node.js 26, ffmpeg
   core, Chrome 3.45 cores (software rendering; a real GPU uses much less).
 - Seek shows a frame in 0.11 - 0.37 s. All functional checks pass.
 
-## Planned
-
-- Post-processing filters with WGSL and screenshot (with or without
-  subtitles).
-
 ## Roadmap
 
 - [x] **Step 0:** plan, README, license, monorepo skeleton, protocol types.
@@ -176,10 +182,11 @@ Machine: Intel Core i5-12500H (16 threads), 15 GB RAM, Node.js 26, ffmpeg
 - [x] **Step 3:** playback controls (rate, video on/off), quality ladder, shared segment cache and ABR.
 - [x] **Step 4:** interrupt engine: video-level rules and session schedules.
 - [x] **Step 5:** subtitles: ASS (SubtitlesOctopus), SRT/VTT renderer, cue API.
-- [ ] **Step 6:** post-processing filters, screenshot, subtitles overlay composition
-  (subtitles overlay composition done).
-- [ ] **Step 7:** examples, HLS support (later stage). Automated checks are in
-  `scripts/checks/` and run with `npm test`.
+- [x] **Step 6:** subtitles overlay composition, post-processing filters
+  (WGSL + WebGL2 fallback), screenshot with or without subtitles.
+- [ ] **Step 7:** examples, HLS support (later stage).
+
+Automated checks are in `scripts/checks/` and run with `npm test`.
 
 ## Contributing
 

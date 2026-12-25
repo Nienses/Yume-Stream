@@ -149,6 +149,16 @@
         </select>
       </label>
       <label>
+        Filter
+        <select id="filter">
+          <option value="none" selected>Off</option>
+          <option value="grayscale">Grayscale</option>
+          <option value="sepia">Sepia</option>
+          <option value="invert">Invert</option>
+          <option value="blur">Blur</option>
+        </select>
+      </label>
+      <label>
         Speed
         <select id="rate">
           <option value="0.5">0.5x</option>
@@ -168,6 +178,8 @@
       <button id="int-clear" type="button">Clear interrupts</button>
     </div>
     <div class="controls">
+      <button id="screenshot-subs" type="button">Screenshot (with subtitles)</button>
+      <button id="screenshot" type="button">Screenshot (no subtitles)</button>
       <button id="copy-report" type="button">Copy report</button>
     </div>
     <p id="status">Connecting...</p>

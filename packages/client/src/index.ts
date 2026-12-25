@@ -23,6 +23,7 @@ import {
 import { AbrController } from './abr.js';
 import { AudioOutput, type AudioDiagnostics } from './audio.js';
 import { FrameCompositor } from './compositor.js';
+import { isVideoFilterId, type VideoFilterId } from './filters.js';
 import { createRenderer, type FrameRenderer, type RenderBackend } from './renderer.js';
 import { SubtitleController, type SubtitleCueEvent, type SubtitleTrackEvent } from './subtitle-controller.js';
 import type { OctopusOptions } from './subtitle-octopus.js';
@@ -31,6 +32,7 @@ import type { SubtitleStyle } from './subtitle-render.js';
 import { StreamTransport } from './transport.js';
 
 export type { RenderBackend } from './renderer.js';
+export type { VideoFilterId } from './filters.js';
 export type { AudioDiagnostics } from './audio.js';
 export type { SubtitleTrackEvent, SubtitleCueEvent } from './subtitle-controller.js';
 export type { OctopusOptions } from './subtitle-octopus.js';
@@ -152,6 +154,16 @@ export interface YumeStreamOptions {
   };
 }
 
+/** Options of `screenshot()`. */
+export interface ScreenshotOptions {
+  /** Include the selected subtitle layer on top of the filtered video. Default true. */
+  includeSubtitles?: boolean;
+  /** Image type. Default 'image/png'. */
+  type?: 'image/png' | 'image/jpeg';
+  /** JPEG quality between 0 and 1. Ignored for PNG. */
+  quality?: number;
+}
+
 /** Snapshot of playback timing, queues and network state, for diagnostics. */
 export interface YumeDiagnostics {
   /** Milliseconds since page load (performance.now()). */
@@ -164,6 +176,8 @@ export interface YumeDiagnostics {
   activeRendition: number | null;
   targetRendition: number | null;
   videoEnabled: boolean;
+  /** Active post-processing filter. */
+  filter: VideoFilterId;
   rate: number;
   videoConfigured: boolean;
   audioConfigured: boolean;
@@ -276,6 +290,10 @@ export class YumeStream {
   private videoDirty = false;
   /** True when the subtitle layer must be recomposed (selection or async draw). */
   private subtitleVisualDirty = false;
+  /** Active video filter; applies to video frames only, never to subtitles. */
+  private videoFilter: VideoFilterId = 'none';
+  /** True after a filter change, so the current frame is drawn again. */
+  private filterDirty = false;
 
   private info: StreamInfo | null = null;
   private currentEpoch = 0;
@@ -413,6 +431,7 @@ export class YumeStream {
       }),
     });
     this.renderer = await createRenderer(compositor.videoCanvas);
+    this.renderer.setFilter(this.videoFilter);
 
     const transport = new StreamTransport(this.options.url, {
       onMessage: (message) => this.onMessage(message),
@@ -598,6 +617,50 @@ export class YumeStream {
   }
 
   /**
+   * Set a post-processing filter on the video image: 'none', 'grayscale',
+   * 'sepia', 'invert' or 'blur'. The filter runs in the video renderer,
+   * before the subtitle overlay, so subtitles are not filtered. Throws on an
+   * unknown filter name.
+   */
+  setFilter(filter: VideoFilterId): void {
+    if (!isVideoFilterId(filter)) throw new Error(`Unknown video filter: ${String(filter)}`);
+    if (this.videoFilter === filter) return;
+    this.videoFilter = filter;
+    this.filterDirty = true;
+    this.renderer?.setFilter(filter);
+  }
+
+  /** Current video filter. */
+  get filter(): VideoFilterId {
+    return this.videoFilter;
+  }
+
+  /**
+   * Capture the current frame as an image blob. The video filter is always
+   * part of the image. With `includeSubtitles` (default true) the selected
+   * subtitle layer is drawn on top; set it to false for the clean video.
+   */
+  async screenshot(options: ScreenshotOptions = {}): Promise<Blob> {
+    if (this.destroyed) throw new Error('Client is destroyed');
+    const compositor = this.compositor;
+    if (!compositor || compositor.videoWidth === 0 || compositor.videoHeight === 0) {
+      throw new Error('No video frame to capture yet');
+    }
+    const canvas = document.createElement('canvas');
+    const overlay = this.subtitles?.overlayKind ?? 'none';
+    const composed = compositor.composeTo(canvas, overlay, {
+      includeSubtitles: options.includeSubtitles !== false,
+    });
+    if (!composed) throw new Error('No video frame to capture yet');
+    const type = options.type ?? 'image/png';
+    const blob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob(resolve, type, options.quality);
+    });
+    if (!blob) throw new Error('Could not encode the screenshot');
+    return blob;
+  }
+
+  /**
    * Select a subtitle track by ID, or null to turn subtitles off. Sends
    * `requestSubtitle` on first use and resolves when the track data is loaded.
    */
@@ -688,6 +751,7 @@ export class YumeStream {
       activeRendition: this.videoRendition,
       targetRendition: this.targetRendition,
       videoEnabled: this.videoOn,
+      filter: this.videoFilter,
       rate: this.playbackRateValue,
       videoConfigured: this.videoConfigured,
       audioConfigured: this.audioConfigured,
@@ -1772,6 +1836,9 @@ export class YumeStream {
       else break;
     }
     if (chosenIndex < 0) {
+      // A filter change redraws the last rendered frame even when no buffered
+      // frame matches the position (for example while paused after a seek).
+      if (this.filterDirty) this.redrawRenderedFrame();
       // In a planned video mute the picture holds the last frame and the
       // audio clock keeps running: no stall and no buffer hold here.
       if (this.videoOn && this.isMutedAt('video', posUs)) return;
@@ -1831,42 +1898,63 @@ export class YumeStream {
     }
 
     const chosen = this.frames[chosenIndex]!;
-    if (chosen.frame !== this.renderedFrame?.frame && this.renderer) {
+    const frameChanged = chosen.frame !== this.renderedFrame?.frame;
+    // A filter change redraws the current frame, so a paused picture follows
+    // the new filter too.
+    if ((frameChanged || this.filterDirty) && this.renderer) {
       let renderNowMs: number | null = null;
       try {
         this.renderer.render(chosen.frame);
+        this.filterDirty = false;
         this.videoDirty = true;
         renderNowMs = performance.now();
-        const previousRenderMs = this.lastRenderMs;
-        this.lastRenderMs = renderNowMs;
-        const activeSwitch = this.activeQualitySwitch;
-        if (
-          activeSwitch &&
-          activeSwitch.phase !== 'pending' &&
-          (activeSwitch.timeUs === null || chosen.tsUs >= activeSwitch.timeUs)
-        ) {
-          this.activeQualitySwitch = null;
-          this.emit('qualitySwitch', {
-            rendition: activeSwitch.rendition,
-            from: activeSwitch.from,
-            auto: activeSwitch.auto,
-            active: false,
-            phase: 'done',
-            ...(previousRenderMs !== null
-              ? { gapMs: Math.round(renderNowMs - previousRenderMs) }
-              : {}),
-          });
+        if (frameChanged) {
+          const previousRenderMs = this.lastRenderMs;
+          this.lastRenderMs = renderNowMs;
+          const activeSwitch = this.activeQualitySwitch;
+          if (
+            activeSwitch &&
+            activeSwitch.phase !== 'pending' &&
+            (activeSwitch.timeUs === null || chosen.tsUs >= activeSwitch.timeUs)
+          ) {
+            this.activeQualitySwitch = null;
+            this.emit('qualitySwitch', {
+              rendition: activeSwitch.rendition,
+              from: activeSwitch.from,
+              auto: activeSwitch.auto,
+              active: false,
+              phase: 'done',
+              ...(previousRenderMs !== null
+                ? { gapMs: Math.round(renderNowMs - previousRenderMs) }
+                : {}),
+            });
+          }
         }
       } catch (err) {
         this.emit('error', err instanceof Error ? err : new Error(String(err)));
       }
-      if (this.renderedFrame) this.renderedFrame.frame.close();
-      this.renderedFrame = chosen;
+      if (frameChanged) {
+        if (this.renderedFrame) this.renderedFrame.frame.close();
+        this.renderedFrame = chosen;
+      }
     }
 
     const removed = this.frames.splice(0, chosenIndex + 1);
     for (const buffered of removed) {
       if (buffered.frame !== this.renderedFrame?.frame) buffered.frame.close();
+    }
+  }
+
+  /** Draw the last rendered frame again after a filter change. */
+  private redrawRenderedFrame(): void {
+    const rendered = this.renderedFrame;
+    if (!rendered || !this.renderer || !this.filterDirty) return;
+    try {
+      this.renderer.render(rendered.frame);
+      this.filterDirty = false;
+      this.videoDirty = true;
+    } catch (err) {
+      this.emit('error', err instanceof Error ? err : new Error(String(err)));
     }
   }
 
