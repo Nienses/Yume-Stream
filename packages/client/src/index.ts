@@ -1302,16 +1302,7 @@ export class YumeStream {
     this.mediaEndUs.video = header.timestampUs;
     this.renditionEndUs = header.timestampUs;
     this.abr.resetMedia();
-    const remaining: BufferedFrame[] = [];
-    for (const buffered of this.frames) {
-      if (buffered.tsUs >= header.timestampUs) buffered.frame.close();
-      else remaining.push(buffered);
-    }
-    this.frames = remaining;
-    if (this.renderedFrame && this.renderedFrame.tsUs >= header.timestampUs) {
-      this.renderedFrame.frame.close();
-      this.renderedFrame = null;
-    }
+    this.dropFramesFrom(header.timestampUs);
     if (this.videoRendition !== rendition.index) {
       this.videoRendition = rendition.index;
       if (this.targetRendition === null || this.targetRendition === rendition.index) {
@@ -1371,9 +1362,29 @@ export class YumeStream {
       }
     }
     if (this.destroyed || this.mediaGeneration !== generation) return;
+    // The flush delivers frames from chunks that were already in the decoder
+    // queue when the config arrived. They belong to the old rendition/source
+    // and are at or after the config time, so drop them again after the flush.
+    // Otherwise they sit ahead of the new frames in the buffer (out of time
+    // order) and the playhead never finds a frame at its position.
+    this.dropFramesFrom(item.timestampUs);
     this.videoConfigBusy = false;
     this.applyVideoConfig(item);
     this.pumpVideoDecode(this.positionUs);
+  }
+
+  /** Close and drop buffered and rendered frames at or after `timestampUs`. */
+  private dropFramesFrom(timestampUs: number): void {
+    const remaining: BufferedFrame[] = [];
+    for (const buffered of this.frames) {
+      if (buffered.tsUs >= timestampUs) buffered.frame.close();
+      else remaining.push(buffered);
+    }
+    this.frames = remaining;
+    if (this.renderedFrame && this.renderedFrame.tsUs >= timestampUs) {
+      this.renderedFrame.frame.close();
+      this.renderedFrame = null;
+    }
   }
 
   /** Reset and configure the video decoder for a queued config item. */
