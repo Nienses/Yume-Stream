@@ -249,10 +249,14 @@ in a select (Off by default), has a filter select and two screenshot buttons
     main subtitles. Inserted clips shift later cues on the output timeline; a
     cue that spans an insert becomes two output cues with the same `index`.
     `plan` updates (insert added or removed) re-map cues without a reload.
-  - **SRT/VTT:** small built-in 2D text renderer (bottom center, wrapping,
-    outline, multi-line; `subtitles.style` sets font family/size/colors/
-    margins). Inline tags are stripped and VTT cue settings (position, line)
-    are ignored in v1.
+  - **SRT/VTT:** the built-in 2D renderer strips inline tags, wraps text and
+    outlines it. `subtitles.style` sets the font, colors and margins. Cues
+    stack at the bottom center by default. Horizontal WebVTT cues can use
+    `line` (row 0 at the top, -1 at the bottom, or a percentage),
+    `position` (horizontal percentage) and `align` (text within the cue box).
+    For example, `line:5% position:10% align:start` puts left-to-right text
+    near the top left. Automatic lines stack above occupied rows. Regions,
+    vertical writing and `size` are ignored.
   - **ASS/SSA:** SubtitlesOctopus (libass in a Web Worker). The app hosts
     `subtitles-octopus.js`, the worker, WASM and fonts and passes their URLs
     in `subtitles.octopus` (`scriptUrl`, `workerUrl`, `legacyWorkerUrl`,
