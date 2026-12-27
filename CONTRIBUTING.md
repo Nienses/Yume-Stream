@@ -23,10 +23,9 @@ npm run build
 The repo uses npm workspaces:
 
 - `packages/protocol`: shared types, timeline rules, stream attributes, control messages.
-- `packages/packager`: HLS VOD packager (`yume-package` CLI, m3u8 + fMP4).
-- Media is HLS on a CDN; the server is a controller only and the client fetches and decodes media.
-- `packages/server`: Node.js server, ffmpeg pipeline, segment cache.
-- `packages/client`: browser client, WebCodecs, renderer, audio.
+- `packages/packager`: HLS VOD packager (`yume-package` CLI, m3u8 + fMP4); see its [README](packages/packager/README.md).
+- `packages/server`: Node.js controller (streams, sessions, plans, interrupts); it never handles media bytes.
+- `packages/client`: browser client, HLS fetch + fMP4 demux, WebCodecs, renderer, audio. Media is HLS on a CDN.
 - `examples/`: test server and test page.
 - `scripts/checks/`: automated server, audio and browser checks.
 
@@ -40,7 +39,7 @@ npm test
 ```
 
 `npm test` builds the packages and runs every check in `scripts/checks/`:
-server checks, the audio stretch check, and browser checks in headless Chrome
+server, packager, audio stretch and browser checks in headless Chrome
 through the Chrome DevTools Protocol. It needs `ffmpeg`, `ffprobe`, `openssl`
 and Chrome. Set `CHROME_BIN` when Chrome is not `google-chrome-stable` in
 `PATH`. The first run creates the test videos in `media/` (gitignored).

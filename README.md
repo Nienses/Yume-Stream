@@ -107,7 +107,7 @@ The control server listens on port 8080 (`ws://localhost:8080/ws`) and sends
 only JSON control messages; the browser fetches all media from the CDN.
 Use `PORT`, `PAGE_PORT` and `MEDIA` to change the ports or the source file.
 
-The HLS packager is a CLI in this repository:
+The HLS packager is a CLI in this repository ([packages/packager](packages/packager/README.md)):
 
 ```bash
 npx yume-package media/test4.mp4 /path/to/cdn/main \
@@ -116,9 +116,11 @@ npx yume-package media/test4.mp4 /path/to/cdn/main \
 
 It writes `master.m3u8`, one video playlist per rendition, one shared audio
 playlist (AAC-LC, separate audio group), fMP4 init/segments and
-`metadata.json` for `addSource`. Upload the directory to any static CDN (CORS
-must allow the page origin). The example server shows the `addSource` call
-with those URLs.
+`metadata.json` for `addSource`. Run `npx yume-package --help` for all
+options (`--segment`, `--audio-bitrate`, `--preset`, `--json`,
+`--no-overwrite`). Upload the directory to any static CDN (CORS must allow
+the page origin). The example server shows the `addSource` call with those
+URLs.
 
 The test page has a **Copy report** button. It copies a text report with the
 browser and version, OS, GPU, WebCodecs/WebGPU support, decode time, stall

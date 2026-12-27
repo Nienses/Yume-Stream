@@ -17,7 +17,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 export interface RenderTarget {
@@ -57,6 +57,15 @@ export interface PackageMetadata {
   segmentSeconds: number;
 }
 
+export interface PackageProgress {
+  stage: 'probe' | 'audio' | 'video' | 'playlist';
+  /** Rendition label for video steps, e.g. "720p". */
+  label?: string;
+  /** 1-based step number inside the stage (video renditions). */
+  current?: number;
+  total?: number;
+}
+
 export interface PackageOptions {
   /** Quality ladder. Default: 1080/720/480/360 steps that fit the source. */
   renditions?: Array<{ width?: number; height?: number; videoBitrate?: number | string }>;
@@ -66,8 +75,13 @@ export interface PackageOptions {
   audioBitrate?: number | string;
   /** x264 preset. Default "veryfast". */
   preset?: string;
-  /** Overwrite existing files in the output directory. Default true. */
+  /**
+   * Overwrite an existing package in the output directory. Default true.
+   * When false, a directory that already has metadata.json fails.
+   */
   overwrite?: boolean;
+  /** Called before each packaging step (for progress output). */
+  onProgress?: (progress: PackageProgress) => void;
 }
 
 const DEFAULT_HEIGHTS = [1080, 720, 480, 360];
@@ -220,6 +234,19 @@ async function runFfmpeg(args: string[]): Promise<void> {
   await run('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error', ...args]);
 }
 
+/** Unique directory name per target; duplicate heights get the bitrate suffix. */
+function renditionNames(targets: RenderTarget[]): string[] {
+  const used = new Set<string>();
+  return targets.map((target) => {
+    let name = `${target.height}p`;
+    if (used.has(name)) name = `${name}-${Math.round(target.videoBitrate / 1000)}k`;
+    let n = 2;
+    while (used.has(name)) name = `${target.height}p-${Math.round(target.videoBitrate / 1000)}k-${n++}`;
+    used.add(name);
+    return name;
+  });
+}
+
 /**
  * Package `input` into an HLS VOD directory and write metadata.json and
  * master.m3u8. Returns the metadata written to metadata.json.
@@ -232,6 +259,8 @@ export async function packageHls(
   const absInput = path.resolve(input);
   const absOut = path.resolve(outDir);
   if (!existsSync(absInput)) throw new Error(`No input file at ${absInput}`);
+  const progress = options.onProgress ?? (() => {});
+  progress({ stage: 'probe' });
   const probeResult = await probe(absInput);
   const segmentSeconds = options.segmentSeconds ?? 2;
   if (!Number.isFinite(segmentSeconds) || segmentSeconds <= 0) {
@@ -243,6 +272,13 @@ export async function packageHls(
   const preset = options.preset ?? 'veryfast';
   const gopFrames = Math.max(1, Math.round(probeResult.frameRate * segmentSeconds));
   const targets = resolveTargets(probeResult, options);
+  const names = renditionNames(targets);
+  if (
+    options.overwrite === false &&
+    (existsSync(path.join(absOut, 'metadata.json')) || existsSync(path.join(absOut, 'master.m3u8')))
+  ) {
+    throw new Error(`Output directory already contains a package: ${absOut}`);
+  }
 
   mkdirSync(absOut, { recursive: true });
 
@@ -252,7 +288,9 @@ export async function packageHls(
   const audioUri = audio ? 'audio/index.m3u8' : null;
 
   if (audio) {
+    progress({ stage: 'audio' });
     const dir = path.join(absOut, 'audio');
+    rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { recursive: true });
     await runFfmpeg([
       '-i', absInput,
@@ -274,9 +312,12 @@ export async function packageHls(
 
   const audioBits = audio ? audioBitrate : 0;
   const renditions: PackageMetadataRendition[] = [];
-  for (const target of targets) {
-    const name = `${target.height}p`;
+  for (let i = 0; i < targets.length; i++) {
+    const target = targets[i]!;
+    const name = names[i]!;
+    progress({ stage: 'video', label: name, current: i + 1, total: targets.length });
     const dir = path.join(absOut, name);
+    rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { recursive: true });
     const bitrateText = String(target.videoBitrate);
     await runFfmpeg([
@@ -330,6 +371,7 @@ export async function packageHls(
     audioUri,
     segmentSeconds,
   };
+  progress({ stage: 'playlist' });
   writeFileSync(path.join(absOut, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
 
   // Master playlist for standard HLS players and CDN tools.

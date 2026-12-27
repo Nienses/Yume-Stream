@@ -1,7 +1,8 @@
 // Packager + HLS/fMP4 client parser check: package a short clip into HLS VOD
 // (m3u8 + fMP4) and verify playlists, init segments and media segments with
 // the client's own HLS and MP4 parsers.
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packageHls } from '@yume-stream/packager';
@@ -100,6 +101,35 @@ await expectReject('empty rendition list rejected', () => packageHls(input, 'tmp
 await expectReject('segmentSeconds <= 0 rejected', () => packageHls(input, 'tmp/packager-check-bad', { segmentSeconds: 0 }), /segmentSeconds must be > 0/);
 await expectReject('non-numeric bitrate rejected', () => packageHls(input, 'tmp/packager-check-bad', { renditions: [{ height: 180, videoBitrate: 'fast' }] }), /bitrate/i);
 rmSync('tmp/packager-check-bad', { recursive: true, force: true });
+
+// CLI: help, version, JSON and summary output, overwrite guard, stale cleanup.
+const cli = path.join(root, 'packages/packager/dist/cli.js');
+const cliRun = (args) => spawnSync(process.execPath, [cli, ...args], { cwd: root, encoding: 'utf8' });
+const help = cliRun(['--help']);
+check('cli --help prints usage and exits 0', help.status === 0 && help.stdout.includes('Usage: yume-package') && help.stdout.includes('--renditions'));
+const ver = cliRun(['--version']);
+const pkgVersion = JSON.parse(readFileSync('packages/packager/package.json', 'utf8')).version;
+check('cli --version prints the package version', ver.status === 0 && ver.stdout.trim() === pkgVersion, ver.stdout.trim());
+const cliOut = 'tmp/packager-cli';
+rmSync(cliOut, { recursive: true, force: true });
+const cliJson = cliRun([input, cliOut, '--renditions', '180p:250k', '--preset', 'ultrafast', '--json']);
+let cliMeta = null;
+try {
+  cliMeta = JSON.parse(cliJson.stdout);
+} catch {}
+check('cli --json packages one rendition and prints metadata', cliJson.status === 0 && cliMeta?.renditions?.length === 1 && cliMeta.renditions[0].height === 180 && existsSync(path.join(cliOut, 'master.m3u8')), `${cliJson.status} ${cliJson.stderr.trim().split('\n').pop()}`);
+check('cli prints progress lines to stderr', /Packaging audio/.test(cliJson.stderr) && /Packaging 180p \(1\/1\)/.test(cliJson.stderr));
+const noOver = cliRun([input, cliOut, '--renditions', '180p:250k', '--preset', 'ultrafast', '--no-overwrite']);
+check('cli --no-overwrite rejects an existing package', noOver.status === 1 && /already contains a package/.test(noOver.stderr), noOver.stderr.trim().split('\n').pop());
+const stale = path.join(cliOut, '180p', 'seg_99999.m4s');
+writeFileSync(stale, 'stale');
+const summaryRun = cliRun([input, cliOut, '--renditions', '180p:250k', '--preset', 'ultrafast']);
+check('cli prints a summary and replaces old segments', summaryRun.status === 0 && summaryRun.stdout.includes('Video:') && summaryRun.stdout.includes('180p/index.m3u8') && summaryRun.stdout.includes('master.m3u8, metadata.json') && !existsSync(stale), summaryRun.status === 0 ? summaryRun.stdout : summaryRun.stderr);
+const badOpt = cliRun([input, cliOut, '--nope']);
+check('cli rejects an unknown option', badOpt.status === 1 && /Unknown option --nope/.test(badOpt.stderr));
+const badRendition = cliRun([input, cliOut, '--renditions', '480p:fast']);
+check('cli rejects an invalid rendition bitrate', badRendition.status === 1 && /Invalid bitrate in rendition/.test(badRendition.stderr));
+rmSync(cliOut, { recursive: true, force: true });
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
 process.exit(failures === 0 ? 0 : 1);

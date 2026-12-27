@@ -407,6 +407,7 @@ yume-stream/
 │   │       ├── messages.ts      JSON control messages (v2)
 │   │       └── index.ts
 │   ├── packager/                @yume-stream/packager (CLI: yume-package)
+│   │   ├── README.md            CLI, options, output layout, CDN setup
 │   │   └── src/
 │   │       ├── index.ts         packageHls: ffmpeg HLS fMP4 package + metadata.json
 │   │       └── cli.ts           yume-package command line
