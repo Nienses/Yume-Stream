@@ -20,7 +20,7 @@ export interface HelloMessage {
   type: 'hello';
   protocol: number;
   streamId: StreamId;
-  /** Optional token checked by the server's connection validator. */
+  /** Optional token. The current server does not validate it. */
   token?: string;
   /** Start position on the effective timeline, in seconds. */
   startTime?: number;

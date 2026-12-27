@@ -253,7 +253,7 @@ export class YumeServer implements SessionHooks {
     };
   }
 
-  /** Remove a stream. Open sessions of that stream are closed. */
+  /** Remove a stream. Current behavior: every open session is closed. */
   removeStream(id: StreamId): boolean {
     const existed = this.streams.delete(id);
     for (const session of [...this.sessions]) {

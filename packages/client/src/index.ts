@@ -172,7 +172,7 @@ export interface YumeStreamOptions {
   streamId: StreamId;
   /** Canvas that receives the image. The client sets its size to the video size. */
   canvas: HTMLCanvasElement;
-  /** Optional token passed to the server's connection validator. */
+  /** Optional token sent in hello. The current server does not validate it. */
   token?: string;
   /** Start position on the effective timeline, in seconds. Default 0. */
   startTime?: number;
