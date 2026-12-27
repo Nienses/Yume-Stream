@@ -130,6 +130,11 @@ check('cli rejects an unknown option', badOpt.status === 1 && /Unknown option --
 const badRendition = cliRun([input, cliOut, '--renditions', '480p:fast']);
 check('cli rejects an invalid rendition bitrate', badRendition.status === 1 && /Invalid bitrate in rendition/.test(badRendition.stderr));
 rmSync(cliOut, { recursive: true, force: true });
+const defaultOut = 'media/clip-hls';
+rmSync(defaultOut, { recursive: true, force: true });
+const defaultRun = cliRun([input, '--renditions', '180p:250k', '--preset', 'ultrafast']);
+check('cli without an output dir writes <input>-hls next to the input', defaultRun.status === 0 && existsSync(path.join(defaultOut, 'master.m3u8')) && existsSync(path.join(defaultOut, 'metadata.json')), defaultRun.status === 0 ? defaultRun.stdout : defaultRun.stderr.trim().split('\n').pop());
+rmSync(defaultOut, { recursive: true, force: true });
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
 process.exit(failures === 0 ? 0 : 1);

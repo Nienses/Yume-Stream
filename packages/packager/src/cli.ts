@@ -3,13 +3,16 @@
  * yume-package: package one media file into an HLS VOD directory for a CDN.
  */
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { packageHls, parseBitrate, type PackageMetadata, type PackageOptions } from './index.js';
 
-const USAGE = `Usage: yume-package <input file> <output dir> [options]
+const USAGE = `Usage: yume-package <input file> [output dir] [options]
 
 Turns one media file into an HLS VOD package (m3u8 + fMP4) for a CDN:
 master.m3u8, one video playlist per rendition, one shared AAC audio
 playlist, metadata.json for YumeServer.addSource().
+
+Without an output dir it writes to <input name>-hls next to the input file.
 
 Options:
   -r, --renditions <list>     Quality ladder by height or size, with optional
@@ -24,9 +27,16 @@ Options:
   -V, --version               Show the version and exit
 
 Examples:
+  yume-package media/test4.mp4
   yume-package media/test4.mp4 /path/to/cdn/main \\
     --renditions 180p:250k,240p:450k,360p:900k,1080p:6000k
 `;
+
+/** Default output dir: <input name>-hls next to the input file. */
+function defaultOutDir(input: string): string {
+  const parsed = path.parse(input);
+  return path.join(parsed.dir, `${parsed.name}-hls`);
+}
 
 function version(): string {
   try {
@@ -141,13 +151,14 @@ async function main(): Promise<void> {
     console.log(version());
     return;
   }
-  if (parsed.positional.length !== 2) {
-    console.error('yume-package: expected an input file and an output directory\n');
+  if (parsed.positional.length < 1 || parsed.positional.length > 2) {
+    console.error('yume-package: expected an input file and an optional output directory\n');
     console.error(USAGE);
     process.exitCode = 2;
     return;
   }
-  const [input, outDir] = parsed.positional as [string, string];
+  const input = parsed.positional[0]!;
+  const outDir = parsed.positional[1] ?? defaultOutDir(input);
   const metadata = await packageHls(input, outDir, {
     ...parsed.options,
     onProgress: (step) => {

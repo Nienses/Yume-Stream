@@ -17,13 +17,25 @@ The package is in this repository as an npm workspace. After `npm install
 
 ## CLI
 
+The shortest form packages a file with the default quality ladder next to
+the input:
+
+```bash
+npx yume-package media/test4.mp4
+# writes media/test4-hls/ (master.m3u8, metadata.json, rendition folders)
+```
+
+Choose the output directory and the ladder yourself when you want control:
+
 ```bash
 npx yume-package media/test4.mp4 /path/to/cdn/main \
   --renditions 180p:250k,240p:450k,360p:900k,1080p:6000k
 ```
 
 ```
-Usage: yume-package <input file> <output dir> [options]
+Usage: yume-package <input file> [output dir] [options]
+
+Without an output dir it writes to <input name>-hls next to the input file.
 
 Options:
   -r, --renditions <list>     Quality ladder by height or size, with optional

@@ -107,9 +107,12 @@ The control server listens on port 8080 (`ws://localhost:8080/ws`) and sends
 only JSON control messages; the browser fetches all media from the CDN.
 Use `PORT`, `PAGE_PORT` and `MEDIA` to change the ports or the source file.
 
-The HLS packager is a CLI in this repository ([packages/packager](packages/packager/README.md)):
+The HLS packager is a CLI in this repository ([packages/packager](packages/packager/README.md)). One command turns a media file into a CDN-ready package:
 
 ```bash
+npx yume-package media/test4.mp4
+# writes media/test4-hls/ with the default 1080p/720p/480p/360p ladder
+
 npx yume-package media/test4.mp4 /path/to/cdn/main \
   --renditions 180p:250k,240p:450k,360p:900k,1080p:6000k
 ```
