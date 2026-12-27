@@ -2006,10 +2006,12 @@ export class YumeStream {
           const mappedStartUs = runStartUs + (sample.timestampUs - runSourceInUs);
           const mappedEndUs = mappedStartUs + sample.durationUs;
           if (mappedStartUs >= runEndUs - 1) break;
-          if (mappedEndUs <= runStartUs + 1) continue;
           if (mappedEndUs > advanceUs) advanceUs = mappedEndUs;
           if (mappedStartUs < runStartUs - 1 || mappedEndUs <= cursorUs + 1) {
             // Decode-only pre-roll: keep the decoder reference chain, drop the frame.
+            // This also covers a run that starts inside a GOP (for example after
+            // a video mute or a cut): the keyframe at the segment start must be
+            // decoded before the first frame of the run.
             prerollSeq++;
             this.emitVideoSample(sample.data, -prerollSeq, 0, sample.keyframe);
           } else {
