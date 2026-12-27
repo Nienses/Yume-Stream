@@ -73,7 +73,8 @@ typecheck and `npm test` for every pull request and push to `main`.
   functions, clear names.
 - Keep comments short and useful. Explain why, not what.
 - Do not add a dependency if a small local module can do the job.
-- Update `README.md` or `docs/architecture.md` when behavior changes.
+- Update `README.md`, `docs/architecture.md`, `docs/usage.md` or
+  `docs/api.md` when behavior changes.
 - Keep commits small and focused. Write the commit message in the imperative
   mood and say why the change is needed.
 

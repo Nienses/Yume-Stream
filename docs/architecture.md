@@ -3,7 +3,9 @@
 This document describes how Yume-Stream works: the protocol, the controller
 server, the HLS packages, the browser client, the quality and buffer logic,
 and the design decisions for v2. For a quick overview, see the
-[README](../README.md).
+[README](../README.md). For how to package media, run the server and use
+the client, see the [usage guide](usage.md); for every method and type, see
+the [API reference](api.md).
 
 > **Status:** Steps 0-6 are implemented (subtitles, filters and screenshot).
 > Media delivery is now client-side HLS VOD from a CDN; the server is a

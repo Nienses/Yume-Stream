@@ -232,7 +232,20 @@ Yume-Stream is early development. These limits are known and not fixed yet:
 - `screenshot({ includeSubtitles })` returns a PNG blob of the current frame
   with or without the selected subtitles. The filter is always included.
 - Playback keeps running in a hidden tab (Worker timer).
-- See [docs/architecture.md](docs/architecture.md) for how it works.
+
+## Documentation
+
+- [docs/usage.md](docs/usage.md) — step-by-step usage guide: package a
+  video, put it on a CDN, run the controller, add the player to a page,
+  and use controls, quality, interrupts, subtitles, filters and
+  diagnostics.
+- [docs/api.md](docs/api.md) — API reference for the packager CLI and
+  `packageHls()`, the server, the browser client, the diagnostics fields
+  and the protocol messages.
+- [docs/architecture.md](docs/architecture.md) — how the controller, the
+  timeline plan, the client and the protocol work.
+- [docs/performance.md](docs/performance.md) — measurements for the
+  client-side HLS design.
 
 ## Performance
 
@@ -288,7 +301,9 @@ HLS ladder):
   server (encoder, probe, segment cache and media packets removed),
   client-side HLS fetch, fMP4 demux and WebCodecs decode (H.264 + AAC),
   `yume-package` CLI, local seek and quality switch, same interrupt behavior.
-- [ ] **Step 7:** more examples and docs (in progress).
+- [ ] **Step 7:** more examples and docs (in progress; the usage guide and
+  API reference are in [docs/usage.md](docs/usage.md) and
+  [docs/api.md](docs/api.md)).
 
 Automated checks are in `scripts/checks/` and run with `npm test`.
 
