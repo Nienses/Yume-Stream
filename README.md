@@ -131,15 +131,58 @@ The filter select shows grayscale, sepia, invert, blur and saturation on the
 video only; subtitles stay unfiltered. The two screenshot buttons save a PNG
 with or without the selected subtitles.
 
-Local requirements: Node.js 24+, `ffmpeg` and `ffprobe` in `PATH` (with
-`libx264` and the native AAC encoder), and a Chromium browser with WebCodecs.
-WebGPU is used when it is available; otherwise the client uses WebGL2. Both
-run the video filters.
+Local requirements: Node.js 24+ and a Chromium browser with WebCodecs.
+`ffmpeg` and `ffprobe` in `PATH` (with `libx264` and the native AAC
+encoder) are needed by the `yume-package` CLI and the example test server to
+create HLS packages and test fixtures; the library server does not run
+ffmpeg. WebGPU is used when it is available; otherwise the client uses
+WebGL2. Both run the video filters.
+
+## How it works
+
+### Earlier design (replaced)
+
+In the earlier steps the Node server handled the media. It ran ffmpeg,
+probed and encoded the sources, kept a shared segment cache, packetized
+H.264 video and Opus audio, and sent the media over the same WebSocket as
+the control messages. The clients received media from the server.
+
+### Current design (client-side media)
+
+Media is now packaged ahead of time into HLS VOD (`m3u8` + fMP4) and served
+from a CDN:
+
+- **Server: controller only.** The server package has no ffmpeg pipeline, no
+  encoder and no media cache. It keeps the stream plan (timeline pieces,
+  interrupts, mutes) and the source metadata with CDN URLs. Over WebSocket it
+  sends small JSON control messages (`welcome`, `info`, `plan`, `interrupt`,
+  `error`). It does not fetch, encode, decode or send media bytes.
+- **Client: fetch and decode.** The browser reads the stream info, downloads
+  the HLS playlists and fMP4 segments for the current rendition and the
+  shared AAC audio playlist from the CDN, demuxes the fMP4 segments itself,
+  and decodes H.264 with WebCodecs `VideoDecoder` and AAC with
+  `AudioDecoder`. It buffers about 12 s ahead while playing (1.5 s while
+  paused) and draws frames with the WebGPU/WebGL2 renderer.
+- **Interrupts behave the same as before.** A `schedule`, `cancel` or a
+  stream rule change bumps the epoch and sends `interrupt`/`plan`. The
+  client applies the new plan from its buffer frontier and fetches the
+  interrupt source (for example a clip) from the CDN. A late interrupt
+  starts at the end of the buffered media, with no seek back.
+- **Seek and quality switches are local.** They restart the client pumps in
+  the same epoch with new CDN fetches; the server does not send a new plan
+  for them.
+
+The repository does not include a CDN upload tool or a hosted CDN. The
+example test server packages the test videos with `yume-package` into
+`tmp/example-cdn/` and serves them on its page server under `/cdn/` only as
+a local test CDN. The library server itself never touches media.
 
 ## Known limitations
 
 Yume-Stream is early development. These limits are known and not fixed yet:
 
+- **HLS VOD only.** Live playlists and encrypted HLS (DRM) are not supported.
+  The CDN must allow CORS for the page origin.
 - **No authentication or Origin check.** The server accepts every WebSocket
   connection and does not check the `Origin` header. Any client that can
   reach the port can connect and play. Run the server on localhost or on a
@@ -148,36 +191,21 @@ Yume-Stream is early development. These limits are known and not fixed yet:
   has no cap on the number of sessions and no rate limit.
 - **The server has no built-in TLS.** Use it behind a reverse proxy if you
   need HTTPS, or the `--https` flag of the demo server for local tests.
-
-### How it works (client-side media)
-
-A viewer connects one WebSocket per stream. The server is a controller: it
-keeps the stream plan (timeline pieces, interrupts, mutes) and sends JSON
-control messages (`welcome`, `info`, `plan`, `interrupt`, `error`). No media
-bytes pass through it, so 1000 viewers on different streams do not load it
-with video encoding or bandwidth.
-
-The browser reads the stream info, finds the CDN URLs of the HLS playlists
-for the current rendition and the shared AAC audio playlist, downloads and
-demuxes the fMP4 segments itself, and feeds Annex-B H.264 and AAC access
-units to WebCodecs. It buffers about 12 s ahead while playing (1.5 s while
-paused). Interrupts work the same way as before: a `schedule`, `cancel` or
-stream rule change bumps the epoch and sends `interrupt`/`plan`; the client
-applies the new plan from its buffer frontier and fetches the interrupt
-source (for example a clip) from the CDN at the planned time. Seek and
-quality switches are local operations (new CDN fetches, same epoch); a late
-interrupt still starts at the end of the buffered media, with no seek back.
+- **The packager needs ffmpeg.** The server runtime does not use ffmpeg, but
+  `yume-package` and the example test server need `ffmpeg` and `ffprobe`
+  (`libx264` + AAC) to create HLS packages and test videos.
 
 ## Features
 
-- Node.js controller server, browser client and HLS packager, TypeScript on
-  both sides.
+- Node.js controller server (no media encoding, decoding or caching),
+  browser client and HLS packager, TypeScript on both sides.
 - HLS VOD (m3u8 + fMP4) on a separate CDN: H.264 video per rendition and
   one shared AAC-LC audio playlist (audio group), packaged by `yume-package`.
 - Client-side fetch, fMP4 demux, WebCodecs decode (H.264 + AAC) and
-  WebGPU render (WebGL2 fallback). Quality ladder with ABR.
-- Play, pause, seek, volume, pitch-preserving playback rate (0.25x - 4x),
-  video on/off and manual quality selection.
+  WebGPU render (WebGL2 fallback). Quality ladder with auto (ABR) and
+  manual selection.
+- Play, pause, seek, volume, pitch-preserving playback rate (0.25x - 4x)
+  and video on/off.
 - 10 s buffer gate before start/resume; stalls hold audio, video and
   progress at the same point.
 - Interrupts (mute, insert, cut) at video level (stream rules) and session
@@ -205,25 +233,57 @@ interrupt still starts at the end of the buffered media, with no seek back.
 
 ## Performance
 
-The measurements in [docs/performance.md](docs/performance.md) were taken on
-the earlier design where the server encoded and sent media over WebSocket.
-They do not describe the client-side HLS design and are kept as a history
-note. The new architecture has not been benchmarked yet.
+Measurements for the client-side HLS design are in
+[docs/performance.md](docs/performance.md) (27 December 2026, `main` at
+`04f96b6`). The earlier report for the old server-encoding design was
+replaced and its numbers no longer describe the code.
+
+Short summary of the new run (one machine, localhost, no real network,
+headless Chrome with software WebGL2, 39.775 s 1024x576 source, 180p-1080p
+HLS ladder):
+
+- **Controller:** `hello` to `info` latency median 1.6 ms; a late interrupt
+  is computed and sent in 0.5 - 0.6 ms (no encoding); 4 sessions used less
+  than the 10 ms CPU tick in a 3 s window and +0.2 MB RSS over 1 session; a
+  viewer sends about 0.18 KB/s of `progress` JSON and the server sends
+  nothing during steady playback.
+- **Media from the local test CDN:** Play click to first 1080p frame 170 ms
+  (with the 10 s buffer gate reached on localhost); 24 s steady playback
+  fetched 18.5 MB in 24 segments (6.1 Mbps average, target 6.13 Mbps), with
+  0 stalls and 0 errors and 24.6 rendered fps on software WebGL2. The test
+  server process used 0.5% of one core while also serving the CDN files.
+- **Local seek and quality switch (same epoch):** seeks inside the cached
+  range showed a frame in 66 - 109 ms with 0 CDN requests; a cold seek
+  fetched 1.39 MB and showed a frame in 76 ms. Quality switch 1080p -> 180p
+  took 148 ms with a 62 ms frame gap; switching back was served from the
+  client cache.
+- **Late interrupts in the browser:** plan message 83 - 90 ms (the
+  controller itself needs 0.5 - 0.6 ms; headless software rendering adds
+  main-thread delay), output start at the buffer frontier, no stall and no
+  error.
+- Chrome CPU was high (about 3.9 cores) and Chrome memory peaked near
+  3 GB because there is no GPU: SwiftShader and CPU video decoding do the
+  work that a normal browser does on hardware.
 
 ## Roadmap
 
 - [x] **Step 0:** plan, README, license, monorepo skeleton, protocol types.
 - [x] **Step 1:** server core: HTTP + WebSocket server, streams and sessions,
-  ffmpeg pipeline (H.264 + Opus), packetization; small test server.
+  ffmpeg pipeline (H.264 + Opus), packetization; small test server. (The
+  server media pipeline and packetization were removed later: media is now
+  HLS on a CDN and the client decodes it.)
 - [x] **Step 2:** client core: WebSocket transport, WebCodecs decode,
   WebGPU render, WebGL2 fallback; small test page.
-- [x] **Step 3:** playback controls (rate, video on/off), quality ladder, shared segment cache and ABR.
+- [x] **Step 3:** playback controls (rate, video on/off), quality ladder and
+  ABR. (The server segment cache was removed later; the client fetches,
+  caches and decodes HLS segments now.)
 - [x] **Step 4:** interrupt engine: video-level rules and session schedules.
 - [x] **Step 5:** subtitles: ASS (SubtitlesOctopus), SRT/VTT renderer, cue API.
 - [x] **Step 6:** subtitles overlay composition, post-processing filters
   (WGSL + WebGL2 fallback), screenshot with or without subtitles.
 - [x] **HLS / client-side media:** HLS VOD package on a CDN, controller-only
-  server, client-side fMP4 demux and WebCodecs decode (H.264 + AAC),
+  server (encoder, probe, segment cache and media packets removed),
+  client-side HLS fetch, fMP4 demux and WebCodecs decode (H.264 + AAC),
   `yume-package` CLI, local seek and quality switch, same interrupt behavior.
 - [ ] **Step 7:** more examples and docs (in progress).
 
