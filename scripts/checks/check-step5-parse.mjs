@@ -8,6 +8,7 @@ import {
   parseSubtitleData,
   parseVtt,
 } from '../../packages/client/dist/subtitle-parse.js';
+import { drawTextCues } from '../../packages/client/dist/subtitle-render.js';
 
 let failures = 0;
 function check(label, cond, extra = '') {
@@ -45,6 +46,7 @@ const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     'note-inline\n60:00.000 --> 61:00.000\nbad minute\n';
   const cues = parseVtt(vtt);
   check('VTT parses two valid cues', cues.length === 2, JSON.stringify(cues));
+  check('VTT reads align and position', cues[0]?.align === 'start' && cues[0]?.position?.value === 10);
   check(
     'VTT cue 0 id/settings/tags',
     cues[0]?.start === 1 && cues[0]?.end === 2.5 && cues[0]?.text === 'Hi there' && cues[0]?.index === 0,
@@ -54,6 +56,68 @@ const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     Math.abs((cues[1]?.start ?? 0) - 3723.004) < 1e-6 &&
       Math.abs((cues[1]?.end ?? 0) - 3724.005) < 1e-6 &&
       cues[1]?.text === 'late cue\nsecond line',
+  );
+}
+
+// ---- WebVTT placement on the subtitle canvas ----
+{
+  const cue = (settings, text) => parseVtt('WEBVTT\n\n00:01.000 --> 00:02.000 ' + settings + '\n' + text)[0];
+  const draws = [];
+  const ctx = {
+    measureText(text) { return { width: text.length * 5 }; },
+    strokeText() {},
+    fillText(text, x, y) { draws.push([text, this.textAlign, x, y]); },
+  };
+  const draw = (...cues) => {
+    draws.length = 0;
+    drawTextCues(ctx, 200, 100, cues, { fontSize: 0.1, lineHeight: 1, maxWidth: 0.8, bottomMargin: 0.1 });
+    return draws;
+  };
+  check(
+    'VTT explicit lines are independent of bottom-stacked defaults',
+    eq(draw(cue('', 'a'), cue('line:0 align:end', 'b'), cue('line:auto', 'c')),
+      [['a', 'center', 100, 70], ['b', 'right', 180, 0], ['c', 'center', 100, 80]]),
+  );
+  check(
+    'VTT percentage position and fractional line',
+    eq(draw(cue('position:20% line:12.5% align:start', 'a')), [['a', 'left', 40, 12.5]]),
+  );
+  check(
+    'VTT automatic lines move above occupied rows',
+    eq(draw(cue('line:-2', 'fixed'), cue('', 'automatic')),
+      [['fixed', 'center', 100, 80], ['automatic', 'center', 100, 70]]),
+  );
+  check(
+    'VTT logical alignment follows each cue, including after punctuation and digits',
+    eq(draw(cue('align:start', '123 שלום'), cue('align:start', 'Hello'), cue('align:end', '...مرحبا')),
+      [['123 שלום', 'right', 180, 60], ['Hello', 'left', 20, 70], ['...مرحبا', 'left', 20, 80]]),
+  );
+  check(
+    'VTT endpoint positions keep short words visible at the requested edge',
+    eq(draw(cue('position:0%', 'ab'), cue('position:100%', 'cd')),
+      [['ab', 'center', 5, 70], ['cd', 'center', 195, 80]]),
+  );
+  const phrase = 'aa bb cc dd ee ff gg hh ii jj kk';
+  check(
+    'VTT edge wrapping widens the box before text falls below the canvas',
+    ['0%', '100%'].every((position) => {
+      const rows = draw(cue('position:' + position, phrase));
+      return rows.map(([text]) => text).join(' ') === phrase && rows.every(([, , , y]) => y >= 0 && y <= 90);
+    }),
+  );
+  check(
+    'VTT negative lines count from the bottom and keep multiline text visible',
+    eq(draw(cue('line:-1 align:right', 'a\nb')), [['a', 'right', 180, 80], ['b', 'right', 180, 90]]),
+  );
+  check(
+    'VTT line and position anchors move the whole cue box',
+    eq(draw(cue('line:50%,center position:85%,line-right align:left', 'a\nb')),
+      [['a', 'left', 10, 40], ['b', 'left', 10, 50]]),
+  );
+  check(
+    'VTT ignores bad settings individually and clamps out-of-frame lines',
+    eq(draw(cue('line:99 line:1.5 position:110% align:bad', 'x')), [['x', 'center', 100, 90]]) &&
+      eq(draw(cue('line:-1% align:left position:20px', 'y')), [['y', 'left', 20, 80]]),
   );
 }
 
@@ -99,6 +163,12 @@ const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     { start: 10.5, end: 11.5, text: 'resumes after insert', index: 3 },
   ];
   const mapped = mapCuesToTimeline(cues, timeline);
+  const positioned = parseVtt('WEBVTT\n\n00:09.000 --> 00:11.000 line:2 align:left position:30%\ntext');
+  const parts = mapCuesToTimeline(positioned, timeline);
+  check(
+    'VTT settings survive both sides of an insert',
+    parts.length === 2 && parts.every((c) => c.line?.value === 2 && c.align === 'left' && c.position?.value === 30),
+  );
   check('mapping splits the spanning cue', mapped.length === 5, JSON.stringify(mapped));
   check('cue before insert unchanged', mapped[0]?.start === 1 && mapped[0]?.end === 2 && mapped[0]?.index === 0);
   check(

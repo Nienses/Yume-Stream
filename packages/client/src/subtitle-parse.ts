@@ -18,6 +18,12 @@ export interface SubtitleCue {
   text: string;
   /** Cue number in the source file, from 0 in file order. */
   index: number;
+  /** WebVTT row number or vertical percentage. Omitted for automatic stacking. */
+  line?: { value: number; percent: boolean; align: 'start' | 'center' | 'end' };
+  /** Horizontal percentage and the point on the cue box to anchor there. */
+  position?: { value: number; align: 'auto' | 'line-left' | 'center' | 'line-right' };
+  /** WebVTT text alignment within the cue box. */
+  align?: 'start' | 'center' | 'end' | 'left' | 'right';
 }
 
 const TIME_EPS = 1e-6;
@@ -118,7 +124,45 @@ export function parseSrt(data: string): SubtitleCue[] {
   return cues;
 }
 
-/** Parse WebVTT text into cues on the file timeline. Cue settings are ignored. */
+function percentage(token: string): number | null {
+  if (!/^\d+(?:\.\d+)?%$/.test(token)) return null;
+  const value = Number(token.slice(0, -1));
+  return value <= 100 ? value : null;
+}
+
+function applyVttSettings(cue: SubtitleCue, settings: string[]): void {
+  for (const setting of settings) {
+    const [key, token = '', extra] = setting.split(':');
+    if (extra !== undefined) continue;
+    if (key === 'align') {
+      if (token === 'start' || token === 'end' || token === 'left' || token === 'right' || token === 'center') {
+        cue.align = token;
+      }
+      continue;
+    }
+
+    const [amount = '', anchor, rest] = token.split(',');
+    if (rest !== undefined) continue;
+    if (key === 'line') {
+      const align = anchor ?? 'start';
+      if (align !== 'start' && align !== 'center' && align !== 'end') continue;
+      if (amount === 'auto') {
+        delete cue.line;
+        continue;
+      }
+      const percent = amount.endsWith('%');
+      const value = percent ? percentage(amount) : /^-?\d+$/.test(amount) ? Number(amount) : null;
+      if (value !== null && (percent || Number.isSafeInteger(value))) cue.line = { value, percent, align };
+    } else if (key === 'position') {
+      const align = anchor ?? 'auto';
+      if (align !== 'auto' && align !== 'line-left' && align !== 'center' && align !== 'line-right') continue;
+      const value = percentage(amount);
+      if (value !== null) cue.position = { value, align };
+    }
+  }
+}
+
+/** Parse WebVTT text and horizontal cue settings on the file timeline. */
 export function parseVtt(data: string): SubtitleCue[] {
   const cues: SubtitleCue[] = [];
   let blocks = normalizeText(data).split(/\n{2,}/);
@@ -134,12 +178,15 @@ export function parseVtt(data: string): SubtitleCue[] {
     const timing = lines[timingIndex]!;
     const arrow = timing.indexOf('-->');
     const start = parseVttTimestamp(timing.slice(0, arrow).trim());
-    const endPart = timing.slice(arrow + 3).trim().split(/\s+/)[0] ?? '';
+    const [endPart = '', ...settings] = timing.slice(arrow + 3).trim().split(/\s+/);
     const end = parseVttTimestamp(endPart);
     if (start === null || end === null) continue;
     const text = cleanInlineText(lines.slice(timingIndex + 1).join('\n'));
     const cue = makeCue(cues.length, start, end, text);
-    if (cue) cues.push(cue);
+    if (cue) {
+      applyVttSettings(cue, settings);
+      cues.push(cue);
+    }
   }
   return cues;
 }
@@ -263,10 +310,9 @@ export function mapCuesToTimeline(cues: SubtitleCue[], timeline: TimelinePiece[]
       const end = Math.min(cue.end, inEnd);
       if (end - start <= TIME_EPS) continue;
       mapped.push({
+        ...cue,
         start: piece.start + (start - inStart),
         end: piece.start + (end - inStart),
-        text: cue.text,
-        index: cue.index,
       });
     }
   }

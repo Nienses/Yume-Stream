@@ -1,6 +1,6 @@
 /**
  * Built-in renderer for plain text subtitles (SRT and WebVTT).
- * Draws centered bottom text with an outline on a transparent canvas.
+ * Draws outlined text on a transparent canvas, at bottom center by default.
  */
 
 import type { SubtitleCue } from './subtitle-parse.js';
@@ -65,6 +65,94 @@ function wrapParagraph(
   return lines;
 }
 
+function textAlignment(cue: SubtitleCue): 'left' | 'center' | 'right' {
+  const align = cue.align ?? 'center';
+  if (align !== 'start' && align !== 'end') return align;
+  // Use the cue's first letter or direction mark, independent of the page language.
+  const first = cue.text.match(/[\p{Letter}\u200e\u200f]/u)?.[0] ?? '';
+  const rtl = /[\u0590-\u08ff\u200f\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1eeff}]/u.test(first);
+  return (align === 'start') === rtl ? 'right' : 'left';
+}
+
+function anchorFraction(align: 'left' | 'center' | 'right' | 'line-left' | 'line-right'): number {
+  if (align === 'left' || align === 'line-left') return 0;
+  if (align === 'right' || align === 'line-right') return 1;
+  return 0.5;
+}
+
+function layoutCue(
+  ctx: CanvasRenderingContext2D,
+  cue: SubtitleCue,
+  width: number,
+  maxWidth: number,
+  maxLines: number,
+) {
+  const align = textAlignment(cue);
+  let boxWidth = maxWidth;
+  let point = width / 2;
+  let anchor = 0.5;
+  if (cue.position) {
+    point = width * cue.position.value / 100;
+    anchor = anchorFraction(cue.position.align === 'auto' ? align : cue.position.align);
+    const room = anchor === 0 ? width - point : anchor === 1 ? point : 2 * Math.min(point, width - point);
+    // At an edge, shift the box just enough to avoid squeezing a word to zero width.
+    let needed = Math.max(1, room);
+    if (needed < maxWidth) {
+      for (const word of cue.text.split(/\s+/)) needed = Math.max(needed, ctx.measureText(word).width);
+    }
+    boxWidth = Math.min(maxWidth, needed);
+  }
+  const paragraphs = cue.text.split('\n');
+  const wrap = (limit: number) => paragraphs.flatMap((p) => wrapParagraph(ctx, p.trim(), limit));
+  let lines = wrap(boxWidth);
+  if (boxWidth < maxWidth && lines.length > maxLines) {
+    // An edge position can leave just one word per row. Keep the text in frame.
+    boxWidth = maxWidth;
+    lines = wrap(boxWidth);
+  }
+  const left = Math.max(0, Math.min(point - anchor * boxWidth, width - boxWidth));
+  const x = left + anchorFraction(align) * boxWidth;
+  return { align, x, boxWidth, lines, line: cue.line };
+}
+
+function lineTop(line: NonNullable<SubtitleCue['line']>, height: number, lineHeight: number, blockHeight: number) {
+  let top = line.percent ? height * line.value / 100 : line.value * lineHeight;
+  if (!line.percent && line.value < 0) {
+    // Row -1 is the last row of the block, even when it wraps.
+    top += height + lineHeight - blockHeight;
+  } else if (line.align === 'center') {
+    top -= blockHeight / 2;
+  } else if (line.align === 'end') {
+    top -= blockHeight;
+  }
+  return Math.max(0, Math.min(top, height - blockHeight));
+}
+
+function placeLines(blocks: ReturnType<typeof layoutCue>[], height: number, lineHeight: number, bottom: number) {
+  const occupied: { top: number; bottom: number }[] = [];
+  const tops = blocks.map(({ line, lines }) => {
+    if (!line) return 0;
+    const blockHeight = lines.length * lineHeight;
+    const top = lineTop(line, height, lineHeight, blockHeight);
+    occupied.push({ top, bottom: top + blockHeight });
+    return top;
+  });
+
+  // Stack automatic cues from the bottom up, skipping rows with explicit positions.
+  occupied.sort((a, b) => b.top - a.top);
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i]!;
+    if (block.line) continue;
+    const blockHeight = block.lines.length * lineHeight;
+    for (const row of occupied) {
+      if (row.top < bottom && row.bottom > bottom - blockHeight) bottom = row.top;
+    }
+    bottom -= blockHeight;
+    tops[i] = Math.max(0, bottom);
+  }
+  return tops;
+}
+
 /**
  * Draw active cues on the subtitle canvas. The caller clears or resizes the
  * canvas; this function only draws text for the given cues.
@@ -82,33 +170,30 @@ export function drawTextCues(
   const fontWeight = 600;
   const family = style.fontFamily ?? DEFAULT_FONT_FAMILY;
   ctx.font = `${fontWeight} ${fontSize}px ${family}`;
-  ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
   ctx.lineJoin = 'round';
   ctx.miterLimit = 2;
 
-  const maxWidth = Math.max(1, width * (style.maxWidth ?? 0.9));
-  const lines: string[] = [];
-  for (const cue of cues) {
-    for (const paragraph of cue.text.split('\n')) {
-      lines.push(...wrapParagraph(ctx, paragraph.trim(), maxWidth));
-    }
-  }
-  if (lines.length === 0) return;
-
+  const maxWidth = Math.min(width, Math.max(1, width * (style.maxWidth ?? 0.9)));
   const marginBottom = Math.round(height * (style.bottomMargin ?? 0.06));
-  const top = height - marginBottom - lines.length * lineHeight;
-  const centerX = width / 2;
+  const blocks = cues.map((cue) => {
+    const available = cue.line ? height : height - marginBottom;
+    return layoutCue(ctx, cue, width, maxWidth, Math.floor(available / lineHeight));
+  });
+  const tops = placeLines(blocks, height, lineHeight, height - marginBottom);
   const outlineWidth = Math.max(1, Math.round(fontSize * (style.outlineWidth ?? 0.12)));
   ctx.lineWidth = outlineWidth;
   ctx.strokeStyle = style.outlineColor ?? 'rgba(0,0,0,0.92)';
   ctx.fillStyle = style.color ?? '#ffffff';
 
-  for (let i = 0; i < lines.length; i++) {
-    const text = lines[i]!;
-    if (!text) continue;
-    const y = top + i * lineHeight;
-    ctx.strokeText(text, centerX, y, maxWidth);
-    ctx.fillText(text, centerX, y, maxWidth);
+  for (const [index, { align, x, lines, boxWidth }] of blocks.entries()) {
+    ctx.textAlign = align;
+    for (let i = 0; i < lines.length; i++) {
+      const text = lines[i]!;
+      if (!text) continue;
+      const y = tops[index]! + i * lineHeight;
+      ctx.strokeText(text, x, y, boxWidth);
+      ctx.fillText(text, x, y, boxWidth);
+    }
   }
 }
