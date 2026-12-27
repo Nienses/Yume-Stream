@@ -25,9 +25,11 @@ plan and interrupts are the core model:
 - **Media control in the player API.** Quality with ABR, pitch-preserving
   playback rate, subtitles (ASS, SRT, WebVTT), video filters and screenshot
   work today.
-- **No MSE or fMP4.** The server sends packets over WebSocket and the client
-  decodes them with WebCodecs (H.264 + Opus). Each viewer has their own
-  position; sessions share one encode cache per stream.
+- **HLS on a CDN, client-side decode.** Media is HLS VOD (m3u8 + fMP4) on a
+  CDN. The viewer's browser fetches and decodes it with WebCodecs (H.264 +
+  AAC). The server is a controller only: it keeps the timeline plan and
+  sends small JSON control messages over WebSocket. Each viewer has their
+  own position.
 
 ## Quick start
 
@@ -80,9 +82,10 @@ New to Docker? These steps do the whole setup.
    docker run --rm yume-stream npm test
    ```
 
-The image includes Node.js 24, ffmpeg (`libx264` + `libopus`) and Chromium,
-so nothing else is needed on the host. The test server creates the test
-videos and subtitles in `media/` inside the container on the first run.
+The image includes Node.js 24, ffmpeg (`libx264` + AAC) and Chromium, so
+nothing else is needed on the host. The test server creates the test videos
+and subtitles in `media/` on the first run, packages them into HLS under
+`tmp/example-cdn/` and serves those files as the test CDN on `/cdn/`.
 
 ### Local
 
@@ -95,11 +98,27 @@ npm run example
 Open <http://localhost:8081> in Chrome or Edge. The test server uses
 `media/test4.mp4` as stream `demo`, and creates the test video and a small
 `media/clip.mp4` for the interrupt buttons with ffmpeg if they do not exist.
-It also creates sample subtitle tracks in `media/` (SRT, WebVTT and ASS) and
-serves them for the subtitle select on the test page. ASS uses SubtitlesOctopus;
-the test server serves its files from the `libass-wasm` dev dependency. It
-listens on port 8080 (`ws://localhost:8080/ws`). Use `PORT`, `PAGE_PORT` and
-`MEDIA` environment variables to change the ports or the source file.
+It packages both sources into HLS (m3u8 + fMP4, 180p/240p/360p/1080p and one
+shared AAC audio playlist) into `tmp/example-cdn/` on the first run and
+serves them with CORS headers as the test CDN (`/cdn/`). The page server
+also serves sample subtitle files (SRT, WebVTT and ASS) from the same path
+and the SubtitlesOctopus files from the `libass-wasm` dev dependency.
+The control server listens on port 8080 (`ws://localhost:8080/ws`) and sends
+only JSON control messages; the browser fetches all media from the CDN.
+Use `PORT`, `PAGE_PORT` and `MEDIA` to change the ports or the source file.
+
+The HLS packager is a CLI in this repository:
+
+```bash
+npx yume-package media/test4.mp4 /path/to/cdn/main \
+  --renditions 180p:250k,240p:450k,360p:900k,1080p:6000k
+```
+
+It writes `master.m3u8`, one video playlist per rendition, one shared audio
+playlist (AAC-LC, separate audio group), fMP4 init/segments and
+`metadata.json` for `addSource`. Upload the directory to any static CDN (CORS
+must allow the page origin). The example server shows the `addSource` call
+with those URLs.
 
 The test page has a **Copy report** button. It copies a text report with the
 browser and version, OS, GPU, WebCodecs/WebGPU support, decode time, stall
@@ -111,9 +130,9 @@ video only; subtitles stay unfiltered. The two screenshot buttons save a PNG
 with or without the selected subtitles.
 
 Local requirements: Node.js 24+, `ffmpeg` and `ffprobe` in `PATH` (with
-`libx264` and `libopus`), and a Chromium browser with WebCodecs. WebGPU is
-used when it is available; otherwise the client uses WebGL2. Both run the
-video filters.
+`libx264` and the native AAC encoder), and a Chromium browser with WebCodecs.
+WebGPU is used when it is available; otherwise the client uses WebGL2. Both
+run the video filters.
 
 ## Known limitations
 
@@ -128,12 +147,33 @@ Yume-Stream is early development. These limits are known and not fixed yet:
 - **The server has no built-in TLS.** Use it behind a reverse proxy if you
   need HTTPS, or the `--https` flag of the demo server for local tests.
 
+### How it works (client-side media)
+
+A viewer connects one WebSocket per stream. The server is a controller: it
+keeps the stream plan (timeline pieces, interrupts, mutes) and sends JSON
+control messages (`welcome`, `info`, `plan`, `interrupt`, `error`). No media
+bytes pass through it, so 1000 viewers on different streams do not load it
+with video encoding or bandwidth.
+
+The browser reads the stream info, finds the CDN URLs of the HLS playlists
+for the current rendition and the shared AAC audio playlist, downloads and
+demuxes the fMP4 segments itself, and feeds Annex-B H.264 and AAC access
+units to WebCodecs. It buffers about 12 s ahead while playing (1.5 s while
+paused). Interrupts work the same way as before: a `schedule`, `cancel` or
+stream rule change bumps the epoch and sends `interrupt`/`plan`; the client
+applies the new plan from its buffer frontier and fetches the interrupt
+source (for example a clip) from the CDN at the planned time. Seek and
+quality switches are local operations (new CDN fetches, same epoch); a late
+interrupt still starts at the end of the buffered media, with no seek back.
+
 ## Features
 
-- Node.js server and browser client, TypeScript on both sides.
-- H.264 video and Opus audio, encoded by ffmpeg into independent segments.
-- Shared per-stream segment cache and rendition ladder, with ABR.
-- WebCodecs decode and WebGPU render (WebGL2 fallback).
+- Node.js controller server, browser client and HLS packager, TypeScript on
+  both sides.
+- HLS VOD (m3u8 + fMP4) on a separate CDN: H.264 video per rendition and
+  one shared AAC-LC audio playlist (audio group), packaged by `yume-package`.
+- Client-side fetch, fMP4 demux, WebCodecs decode (H.264 + AAC) and
+  WebGPU render (WebGL2 fallback). Quality ladder with ABR.
 - Play, pause, seek, volume, pitch-preserving playback rate (0.25x - 4x),
   video on/off and manual quality selection.
 - 10 s buffer gate before start/resume; stalls hold audio, video and
@@ -163,21 +203,10 @@ Yume-Stream is early development. These limits are known and not fixed yet:
 
 ## Performance
 
-Measured on 23 December 2026 for commit `1f62ee1` plus a client fix for
-buffered mutes (detail in [docs/performance.md](docs/performance.md)).
-Machine: Intel Core i5-12500H (16 threads), 15 GB RAM, Node.js 26, ffmpeg
-9.1, headless Chrome 158 with software WebGL2 (no GPU).
-
-- Server: first video packet in 0.10 s (180p) to 0.41 s (1080p); a 10 s
-  buffer fills in 0.42 s to 1.30 s.
-- 4 viewers share one encode: +1.7% server CPU and +5.6% fill time over
-  1 viewer (1.19 s vs 1.17 s CPU for 12 s of 1080p).
-- Interrupt plan message: 0.8 - 2.6 ms on the server; a cold insert or cut
-  needs 0.39 - 0.40 s to encode the new source.
-- Browser 1080p playback (software rendering): 26 fps drawn, median frame
-  gap 37 ms, no stalls, 9.7 - 11.9 s video lead; server uses 3% of one
-  core, Chrome 3.45 cores (software rendering; a real GPU uses much less).
-- Seek shows a frame in 0.11 - 0.37 s. All functional checks pass.
+The measurements in [docs/performance.md](docs/performance.md) were taken on
+the earlier design where the server encoded and sent media over WebSocket.
+They do not describe the client-side HLS design and are kept as a history
+note. The new architecture has not been benchmarked yet.
 
 ## Roadmap
 
@@ -191,7 +220,10 @@ Machine: Intel Core i5-12500H (16 threads), 15 GB RAM, Node.js 26, ffmpeg
 - [x] **Step 5:** subtitles: ASS (SubtitlesOctopus), SRT/VTT renderer, cue API.
 - [x] **Step 6:** subtitles overlay composition, post-processing filters
   (WGSL + WebGL2 fallback), screenshot with or without subtitles.
-- [ ] **Step 7:** examples, HLS support (later stage).
+- [x] **HLS / client-side media:** HLS VOD package on a CDN, controller-only
+  server, client-side fMP4 demux and WebCodecs decode (H.264 + AAC),
+  `yume-package` CLI, local seek and quality switch, same interrupt behavior.
+- [ ] **Step 7:** more examples and docs (in progress).
 
 Automated checks are in `scripts/checks/` and run with `npm test`.
 

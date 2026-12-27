@@ -8,7 +8,7 @@ the pull request steps.
 Requirements:
 
 - Node.js 24 or newer (tested on Node 24 and Node 26).
-- `ffmpeg` and `ffprobe` in `PATH`, with `libx264` and `libopus`.
+- `ffmpeg` and `ffprobe` in `PATH`, with `libx264` and the native AAC encoder.
 - `openssl` for the HTTPS test server and browser checks.
 - A Chromium browser (Chrome or Edge) with WebCodecs for the test page and
   the browser checks.
@@ -22,7 +22,9 @@ npm run build
 
 The repo uses npm workspaces:
 
-- `packages/protocol`: shared types, packet header, control messages.
+- `packages/protocol`: shared types, timeline rules, stream attributes, control messages.
+- `packages/packager`: HLS VOD packager (`yume-package` CLI, m3u8 + fMP4).
+- Media is HLS on a CDN; the server is a controller only and the client fetches and decodes media.
 - `packages/server`: Node.js server, ffmpeg pipeline, segment cache.
 - `packages/client`: browser client, WebCodecs, renderer, audio.
 - `examples/`: test server and test page.

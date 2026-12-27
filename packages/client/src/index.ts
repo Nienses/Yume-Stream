@@ -1,24 +1,27 @@
 /**
  * @yume-stream/client
  *
- * Browser client: WebSocket transport, WebCodecs decoding (H.264 + Opus),
- * WebGPU / WebGL2 rendering and the playback clock.
+ * Browser client: WebSocket control transport, HLS (m3u8 + fMP4) fetcher
+ * and demuxer, WebCodecs decoding (H.264 + AAC), WebGPU / WebGL2 rendering
+ * and the playback clock.
+ *
+ * The server is a controller: it sends the plan (runs, mutes, interrupts) and
+ * plan changes over the WebSocket. The client fetches media from the CDN URLs
+ * in the stream info and decodes it locally.
  */
 
 import {
-  PACKET_VERSION,
-  PacketFlags,
-  PacketTrack,
   PROTOCOL_VERSION,
   type ClientMessage,
   type Instruction,
   type InterruptInfo,
   type MuteInterval,
-  type PacketHeader,
   type ServerMessage,
+  type SourceAttributes,
   type StreamId,
   type StreamInfo,
   type SubtitleTrackId,
+  type TrackRun,
 } from '@yume-stream/protocol';
 import { AbrController } from './abr.js';
 import { AudioOutput, type AudioDiagnostics } from './audio.js';
@@ -39,6 +42,9 @@ import { SubtitleController, type SubtitleCueEvent, type SubtitleTrackEvent } fr
 import type { OctopusOptions } from './subtitle-octopus.js';
 import type { SubtitleCue } from './subtitle-parse.js';
 import type { SubtitleStyle } from './subtitle-render.js';
+import { segmentAt } from './hls.js';
+import { demuxSegment } from './mp4.js';
+import { HlsMediaLoader } from './media-loader.js';
 import { StreamTransport } from './transport.js';
 
 export type {
@@ -126,6 +132,12 @@ const BUFFER_SLACK_US = 100_000;
 const DECODE_AHEAD_US = 2_000_000;
 /** Maximum video chunks in the decoder queue before new packets wait in the packet queue. */
 const MAX_DECODE_QUEUE = 16;
+/** Media fetched ahead of the playhead while playing, in microseconds. */
+const PLAYING_LEAD_US = 12_000_000;
+/** Media fetched ahead of the playhead while paused or idle, in microseconds. */
+const PAUSED_LEAD_US = 1_500_000;
+/** How often an idle pump checks whether the lead window moved, in milliseconds. */
+const PUMP_IDLE_MS = 40;
 /** A decoded frame this far ahead of the playhead still counts as usable video. */
 const FRAME_GAP_TOLERANCE_US = 500_000;
 /** Time after a hold starts before ABR may step down while buffering, in milliseconds. */
@@ -290,7 +302,14 @@ type VideoQueueItem =
     };
 
 type AudioItem =
-  | { kind: 'config'; description: Uint8Array; timestampUs: number }
+  | {
+      kind: 'config';
+      description: Uint8Array;
+      timestampUs: number;
+      codec: string;
+      sampleRate: number;
+      channels: number;
+    }
   | { kind: 'packet'; data: Uint8Array; timestampUs: number; durationUs: number }
   | { kind: 'end' };
 
@@ -420,6 +439,18 @@ export class YumeStream {
   private readonly abr = new AbrController();
   private lastAbrCheckMs = 0;
 
+  /** HLS playlists, init segments and media segments fetched from the CDN. */
+  private readonly loader = new HlsMediaLoader();
+  /** Bumped on every pump restart; an old pump stops when its token is stale. */
+  private videoPumpToken = 0;
+  private audioPumpToken = 0;
+  private videoPumpFinished = false;
+  private audioPumpFinished = false;
+  private audioEndQueued = false;
+  /** Last `buffered` value reported to the server, in microseconds. */
+  private lastBufferedReportUs = 0;
+  private pumpErrorText: string | null = null;
+
   // Playback controls
   private videoOn = true;
   private playbackRateValue = 1;
@@ -447,8 +478,13 @@ export class YumeStream {
       assCanvas: compositor.assCanvas,
       style: this.options.subtitles?.style ?? {},
       ...(this.options.subtitles?.octopus ? { octopus: this.options.subtitles.octopus } : {}),
-      requestTrack: (trackId) => {
-        this.transport?.send({ type: 'requestSubtitle', trackId });
+      requestTrack: async (trackId) => {
+        const track = this.info?.attributes.subtitles.find((entry) => entry.id === trackId);
+        if (!track) throw new Error(`No subtitle track "${trackId}" in this stream`);
+        const response = await fetch(track.uri);
+        if (!response.ok) throw new Error(`HTTP ${response.status} for subtitle ${track.uri}`);
+        const text = await response.text();
+        return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
       },
       emitTrack: (event) => {
         this.subtitleVisualDirty = true;
@@ -470,7 +506,6 @@ export class YumeStream {
 
     const transport = new StreamTransport(this.options.url, {
       onMessage: (message) => this.onMessage(message),
-      onPacket: (header, payload) => this.onPacket(header, payload),
       onClose: (code, reason) => this.onClose(code, reason),
     });
     this.transport = transport;
@@ -491,9 +526,10 @@ export class YumeStream {
       ...(this.options.startTime !== undefined ? { startTime: this.options.startTime } : {}),
     };
     transport.send(hello);
-    // Tell the server the start position right away, so it keeps the paused
-    // lead from the first packet and does not flood the client before play.
-    transport.send({ type: 'progress', time: this.options.startTime ?? 0, paused: true });
+    // Tell the server the start position right away, so a late instruction
+    // before play starts from this point.
+    const initial = this.options.startTime ?? 0;
+    transport.send({ type: 'progress', time: initial, paused: true, buffered: initial });
     this.rafId = requestAnimationFrame(this.frameLoop);
     this.startTicker();
     document.addEventListener('visibilitychange', this.handleVisibility);
@@ -505,10 +541,9 @@ export class YumeStream {
   async play(): Promise<void> {
     if (!this.info || this.destroyed || this.playbackState === 'playing') return;
     if (this.playbackState === 'ended') {
-      // Restart from the beginning: ask the server for a fresh plan at time 0,
-      // then start playing when the new info arrives.
+      // Restart from the beginning locally, then play when the buffer is ready.
       this.seekInternal(0);
-      this.autoPlayOnInfo = true;
+      await this.startPlayback(0);
       return;
     }
     await this.startPlayback(this.positionUs);
@@ -617,6 +652,8 @@ export class YumeStream {
     if (this.videoOn === enabled) return;
     this.videoOn = enabled;
     if (!enabled) {
+      this.videoPumpToken++;
+      this.videoPumpFinished = true;
       for (const buffered of this.frames) buffered.frame.close();
       this.frames = [];
       this.videoPackets = [];
@@ -628,22 +665,29 @@ export class YumeStream {
       this.cancelQualitySwitch();
       this.endStall();
       this.abr.resetAll();
+      this.updateEnded();
       // Audio continues without video: let the clock run again.
       if (this.heldPositionUs !== null && this.playbackState === 'playing') void this.resumeHold();
       return;
     }
+    this.videoPumpFinished = false;
     this.videoConfigured = false;
     this.renditionEndUs = 0;
     this.mediaEndUs.video = 0;
     const renditions = this.info?.attributes.renditions ?? [];
     if (renditions.length > 0) {
       const index = this.targetRendition ?? this.videoRendition ?? renditions[renditions.length - 1]!.index;
+      const posUs = this.positionUs;
       if (this.playbackState === 'playing' && this.heldPositionUs === null) {
         // Video starts again from this position: hold audio/clock until its buffer fills.
-        const posUs = this.positionUs;
         this.beginHold(posUs, 'buffering', this.bufferDetail(posUs));
       }
-      this.sendRendition(index);
+      this.pendingRendition = true;
+      this.videoPackets = [];
+      this.mediaEndUs.video = posUs;
+      this.renditionEndUs = posUs;
+      this.abr.resetMedia();
+      this.startVideoPump(posUs);
     }
   }
 
@@ -1101,20 +1145,32 @@ export class YumeStream {
     if (!this.info) return;
     const maxTime = Math.max(0, this.durationUs / 1_000_000 - 0.05);
     const clamped = Math.min(Math.max(0, time), maxTime);
-    this.autoPlayOnInfo = this.playbackState === 'playing';
+    const wasPlaying = this.playbackState === 'playing';
     this.seeking = true;
     this.resetMedia();
     this.pausedPositionUs = clamped * 1_000_000;
-    this.transport?.send({ type: 'seek', time: clamped });
     this.sendProgress();
+    this.startPumps(this.pausedPositionUs);
+    this.seeking = false;
+    if (wasPlaying) void this.startPlayback(this.pausedPositionUs);
   }
 
-  /** Tell the server where playback is, so it sends only a small lead ahead. */
+  /** Tell the server where playback is and how far it is buffered ahead. */
   private sendProgress(): void {
     if (!this.info || this.destroyed) return;
     this.lastProgressSentMs = performance.now();
     const time = Math.min(Math.max(0, this.position), Math.max(0, this.duration - 0.05));
-    this.transport?.send({ type: 'progress', time, paused: this.playbackState !== 'playing' });
+    const buffered = Math.min(
+      Math.max(this.position, this.mediaEndUs.video / 1_000_000, this.mediaEndUs.audio / 1_000_000),
+      this.duration,
+    );
+    this.lastBufferedReportUs = Math.round(buffered * 1_000_000);
+    this.transport?.send({
+      type: 'progress',
+      time,
+      paused: this.playbackState !== 'playing',
+      buffered,
+    });
   }
 
   private setState(next: PlaybackState): void {
@@ -1216,15 +1272,6 @@ export class YumeStream {
       case 'interrupt':
         this.emit('interrupt', message.interrupt);
         break;
-      case 'subtitle':
-        this.subtitles?.onSubtitleMessage(message);
-        break;
-      case 'end':
-        if (message.epoch === this.currentEpoch) {
-          this.endedReceived = true;
-          this.enqueueAudio({ kind: 'end' });
-        }
-        break;
       case 'error': {
         const error = new Error(`${message.code}: ${message.message}`);
         if (this.connectReject) {
@@ -1243,10 +1290,7 @@ export class YumeStream {
 
   private onInfo(info: StreamInfo): void {
     const wasPlaying = this.playbackState === 'playing';
-    const autoPlay = wasPlaying || this.autoPlayOnInfo;
-    this.autoPlayOnInfo = false;
-
-    const startUs = info.attributes.startTime * 1_000_000;
+    const startUs = Math.round(info.attributes.startTime * 1_000_000);
     this.info = info;
     this.currentEpoch = info.attributes.epoch;
     this.durationUs = info.attributes.duration * 1_000_000;
@@ -1256,15 +1300,13 @@ export class YumeStream {
     this.resetMedia();
     this.seeking = false;
     this.pausedPositionUs = Math.min(Math.max(0, startUs), this.durationUs);
-    // A new epoch restarts both decoders with fresh config packets.
-    this.videoConfigured = false;
-    this.audioConfigured = false;
-    // Report the new position at once, before the media packets arrive.
+    // Report the start position at once, so late instructions use it.
     this.sendProgress();
+    this.startPumps(this.pausedPositionUs);
 
-    if (autoPlay) {
+    if (wasPlaying) {
       void this.startPlayback(this.pausedPositionUs);
-    } else if (!wasPlaying && this.playbackState === 'ended') {
+    } else if (this.playbackState === 'ended') {
       this.setState('paused');
     }
 
@@ -1273,23 +1315,23 @@ export class YumeStream {
 
   /**
    * Mid-stream plan change: replace the stream info and epoch but keep the
-   * decoders, queues, buffers and playback position. The buffered media
-   * already received stays valid; new packets use the new epoch and plan.
+   * buffered media before the frontier and the playback position. The server
+   * applied the new plan from the buffer frontier it got from us
+   * (`info.attributes.startTime`); media after it is dropped and the pumps
+   * restart from the frontier with fresh decoder configs.
    */
   private onPlan(info: StreamInfo): void {
-    // A plan change can drop a mute that was already sent to this client
-    // (for example: replace/clear while the buffered media ahead of the
-    // playhead still has the gap from the old mute). Keep those buffered
-    // gaps in the mute list, clamped to the media already received, so the
-    // player still treats them as a planned mute and does not stall there.
+    const frontierUs = Math.round(Math.min(info.attributes.startTime, info.attributes.duration) * 1_000_000);
+    // A plan change can drop a mute that was already buffered on this client.
+    // Keep those buffered gaps in the mute list, clamped to the frontier, so
+    // the player still treats them as a planned mute and does not stall there.
     const previous = this.info;
-    if (previous && previous.attributes.epoch !== info.attributes.epoch && previous.mutes.length > 0) {
+    if (previous && previous.attributes.epoch !== info.attributes.epoch && previous.mutes.length > 0 && frontierUs > 0) {
       const posUs = this.positionUs;
-      const received = { video: this.mediaEndUs.video, audio: this.mediaEndUs.audio };
       const kept: MuteInterval[] = [...info.mutes];
       for (const mute of previous.mutes) {
         const startUs = Math.round(mute.start * 1_000_000);
-        const endUs = Math.min(Math.round(mute.end * 1_000_000), received[mute.track]);
+        const endUs = Math.min(Math.round(mute.end * 1_000_000), frontierUs);
         if (endUs <= startUs || endUs <= posUs) continue;
         kept.push({ track: mute.track, start: startUs / 1_000_000, end: endUs / 1_000_000 });
       }
@@ -1302,72 +1344,84 @@ export class YumeStream {
     this.durationUs = info.attributes.duration * 1_000_000;
     this.subtitles?.onStreamInfo(info);
     this.subtitleVisualDirty = true;
+
+    const restartUs = Math.max(0, Math.min(frontierUs, this.durationUs));
+    this.dropFramesFrom(restartUs);
+    this.videoPackets = this.videoPackets.filter((item) => item.timestampUs < restartUs);
+    this.audioQueue = this.audioQueue.filter((item) => item.kind !== 'end' && item.timestampUs < restartUs);
+    this.output.trimAfter(restartUs);
+    if (this.mediaEndUs.video > restartUs) this.mediaEndUs.video = restartUs;
+    if (this.renditionEndUs > restartUs) this.renditionEndUs = restartUs;
+    if (this.mediaEndUs.audio > restartUs) this.mediaEndUs.audio = restartUs;
+    this.endedReceived = false;
+    this.endedEmitted = false;
+    if (this.playbackState === 'ended') this.setState('paused');
+    this.startPumps(restartUs);
     this.sendProgress();
     this.emit('info', info);
   }
 
-  // ---- Media packets ----
+  // ---- Media input (from the HLS pumps) ----
 
-  private onPacket(header: PacketHeader, payload: Uint8Array): void {
-    if (header.version !== PACKET_VERSION) return;
-    if (header.epoch !== this.currentEpoch) return; // packet from an old plan
-    const isConfig = (header.flags & PacketFlags.Config) !== 0;
-    const isKeyframe = (header.flags & PacketFlags.Keyframe) !== 0;
+  /** Queue a fresh decoder config; source and rendition switches use it too. */
+  private emitVideoConfig(avcC: Uint8Array, timestampUs: number, rendition: number): void {
+    if (!this.videoOn) return;
+    this.enqueueVideoConfig(avcC, timestampUs, rendition);
+  }
 
-    const nowMs = performance.now();
-    const mediaEndUs = header.timestampUs + header.durationUs;
-    if (header.track === PacketTrack.Video) {
-      if (!this.videoOn) return;
-      if (isConfig) {
-        this.enqueueVideoConfig(payload, header);
-      } else if (!this.pendingRendition) {
-        if (mediaEndUs > this.mediaEndUs.video) this.mediaEndUs.video = mediaEndUs;
-        if (mediaEndUs > this.renditionEndUs) this.renditionEndUs = mediaEndUs;
-        this.abr.noteMedia(this.renditionEndUs);
-        this.lastVideoPacketMs = nowMs;
-        if (isKeyframe) this.lastVideoKeyframeMs = nowMs;
-        this.videoPackets.push({
-          kind: 'packet',
-          data: payload,
-          timestampUs: header.timestampUs,
-          durationUs: header.durationUs,
-          keyframe: isKeyframe,
-        });
-      }
-    } else if (header.track === PacketTrack.Audio) {
-      if (mediaEndUs > this.mediaEndUs.audio) this.mediaEndUs.audio = mediaEndUs;
-      if (isConfig) {
-        this.lastAudioConfigMs = nowMs;
-        this.enqueueAudio({
-          kind: 'config',
-          description: new Uint8Array(payload),
-          timestampUs: header.timestampUs,
-        });
-      } else {
-        this.lastAudioPacketMs = nowMs;
-        this.enqueueAudio({
-          kind: 'packet',
-          data: new Uint8Array(payload),
-          timestampUs: header.timestampUs,
-          durationUs: header.durationUs,
-        });
-      }
+  /** Queue one video sample. Negative timestamps are decode-only pre-roll frames. */
+  private emitVideoSample(data: Uint8Array, timestampUs: number, durationUs: number, keyframe: boolean): void {
+    if (!this.videoOn || this.pendingRendition) return;
+    if (timestampUs >= 0) {
+      const mediaEndUs = timestampUs + durationUs;
+      if (mediaEndUs > this.mediaEndUs.video) this.mediaEndUs.video = mediaEndUs;
+      if (mediaEndUs > this.renditionEndUs) this.renditionEndUs = mediaEndUs;
+      this.abr.noteMedia(this.renditionEndUs);
+      this.lastVideoPacketMs = performance.now();
+      if (keyframe) this.lastVideoKeyframeMs = performance.now();
     }
+    this.videoPackets.push({ kind: 'packet', data, timestampUs, durationUs, keyframe });
+  }
+
+  /** Queue an audio decoder config (AAC AudioSpecificConfig from the init segment). */
+  private emitAudioConfig(
+    description: Uint8Array,
+    timestampUs: number,
+    attrs: { codec: string; sampleRate: number; channels: number },
+  ): void {
+    this.lastAudioConfigMs = performance.now();
+    if (timestampUs > this.mediaEndUs.audio) this.mediaEndUs.audio = timestampUs;
+    this.enqueueAudio({
+      kind: 'config',
+      description: new Uint8Array(description),
+      timestampUs,
+      codec: attrs.codec,
+      sampleRate: attrs.sampleRate,
+      channels: attrs.channels,
+    });
+  }
+
+  /** Queue one raw AAC access unit. */
+  private emitAudioSample(data: Uint8Array, timestampUs: number, durationUs: number): void {
+    const endUs = timestampUs + durationUs;
+    if (endUs > this.mediaEndUs.audio) this.mediaEndUs.audio = endUs;
+    this.lastAudioPacketMs = performance.now();
+    this.enqueueAudio({ kind: 'packet', data, timestampUs, durationUs });
   }
 
   /**
-   * A video config packet arrived. Configs are applied in stream order when
-   * the decoder reaches them: a source switch (insert/cut) changes the
-   * in-band stream at the config timestamp while earlier packets from the
-   * old source are still queued. Keep queued packets before the config time,
-   * drop the ones at/after it, and put the config in the queue.
+   * A video config arrived. Configs are applied in stream order when the
+   * decoder reaches them: a source switch (insert/cut) or rendition switch
+   * changes the in-band stream at the config timestamp while earlier packets
+   * from the old source are still queued. Keep queued packets before the
+   * config time, drop the ones at/after it, and put the config in the queue.
    */
-  private enqueueVideoConfig(avcC: Uint8Array, header: PacketHeader): void {
+  private enqueueVideoConfig(avcC: Uint8Array, timestampUs: number, renditionIndex: number): void {
     const info = this.info;
     if (!info) return;
     const renditions = info.attributes.renditions;
     const rendition =
-      renditions.find((r) => r.index === header.rendition) ?? renditions[renditions.length - 1] ?? null;
+      renditions.find((r) => r.index === renditionIndex) ?? renditions[renditions.length - 1] ?? null;
     if (!rendition) return;
     const previousRendition = this.videoRendition;
     const switching = previousRendition !== null && previousRendition !== rendition.index;
@@ -1376,21 +1430,21 @@ export class YumeStream {
     // queue this config after them. Items at/after the config time belong to
     // the old source/rendition and are dropped.
     const remainingPackets: VideoQueueItem[] = this.videoPackets.filter(
-      (item) => item.timestampUs < header.timestampUs,
+      (item) => item.timestampUs < timestampUs,
     );
     remainingPackets.push({
       kind: 'config',
       avcC: new Uint8Array(avcC),
-      timestampUs: header.timestampUs,
+      timestampUs,
       rendition: rendition.index,
     });
     this.videoPackets = remainingPackets;
     this.pendingRendition = false;
     // Media after the config time is new (old ahead packets were dropped).
-    this.mediaEndUs.video = header.timestampUs;
-    this.renditionEndUs = header.timestampUs;
+    this.mediaEndUs.video = timestampUs;
+    this.renditionEndUs = timestampUs;
     this.abr.resetMedia();
-    this.dropFramesFrom(header.timestampUs);
+    this.dropFramesFrom(timestampUs);
     if (this.videoRendition !== rendition.index) {
       this.videoRendition = rendition.index;
       if (this.targetRendition === null || this.targetRendition === rendition.index) {
@@ -1404,13 +1458,13 @@ export class YumeStream {
     }
 
     // The decoder switches to the new rendition at this point. The old
-    // frames are gone at/after header.timestampUs, so a visible gap starts
-    // here and ends when the first new frame is rendered.
+    // frames are gone at/after timestampUs, so a visible gap starts here
+    // and ends when the first new frame is rendered.
     if (switching) {
       const active = this.activeQualitySwitch;
       if (active && active.rendition === rendition.index) {
         active.phase = 'applying';
-        active.timeUs = header.timestampUs;
+        active.timeUs = timestampUs;
         this.emit('qualitySwitch', {
           rendition: active.rendition,
           from: active.from,
@@ -1425,7 +1479,7 @@ export class YumeStream {
           from: previousRendition,
           auto,
           phase: 'applying',
-          timeUs: header.timestampUs,
+          timeUs: timestampUs,
         };
         this.emit('qualitySwitch', {
           rendition: rendition.index,
@@ -1526,7 +1580,7 @@ export class YumeStream {
         if (this.destroyed || this.audioWorkerToken !== token) return;
         const item = this.audioQueue.shift()!;
         if (item.kind === 'config') {
-          await this.configureAudio(item.description, item.timestampUs, token);
+          await this.configureAudio(item, token);
         } else if (item.kind === 'packet') {
           this.decodeAudio(item.data, item.timestampUs, item.durationUs);
         } else {
@@ -1539,8 +1593,7 @@ export class YumeStream {
   }
 
   private async configureAudio(
-    opusHead: Uint8Array,
-    timestampUs: number,
+    item: Extract<AudioItem, { kind: 'config' }>,
     token: number,
   ): Promise<void> {
     if (!this.info) return;
@@ -1554,9 +1607,10 @@ export class YumeStream {
       });
     }
     const decoder = this.audioDecoder;
-    // Each audio segment is encoded on its own. Flush the previous segment's
-    // packets, then reset and configure so the new segment starts clean (its
-    // pre-skip is skipped and no state leaks from the old segment).
+    const timestampUs = item.timestampUs;
+    // A source switch or epoch change starts a new AAC stream. Flush the
+    // previous stream's packets, then reset and configure so the new stream
+    // starts clean and no state leaks across the boundary.
     if (decoder.state === 'configured') {
       try {
         await decoder.flush();
@@ -1565,18 +1619,17 @@ export class YumeStream {
         return;
       }
       if (this.destroyed || this.audioWorkerToken !== token) return;
-      // The previous segment's last Opus packet decodes with padding after
-      // the segment end. Cut it at the new segment's start so no silence
-      // plays at the boundary.
+      // Cut the previous stream at the new stream's start so no padding or
+      // leftover samples play across the boundary.
       this.output.trimAfter(timestampUs);
     }
     try {
       if (decoder.state === 'configured') decoder.reset();
       decoder.configure({
-        codec: 'opus',
-        sampleRate: 48000,
-        numberOfChannels: this.info.attributes.audio?.channels ?? 2,
-        description: new Uint8Array(opusHead),
+        codec: item.codec,
+        sampleRate: item.sampleRate,
+        numberOfChannels: item.channels,
+        description: new Uint8Array(item.description),
       });
       this.audioConfigured = true;
     } catch (err) {
@@ -1654,7 +1707,9 @@ export class YumeStream {
       const elapsed = performance.now() - submittedAt;
       this.decodeMsAvg = this.decodeMsAvg === null ? elapsed : this.decodeMsAvg * 0.8 + elapsed * 0.2;
     }
-    if (!this.videoOn) {
+    // Negative timestamps are decode-only pre-roll frames (keyframe to the
+    // seek/cut point): they keep the decoder reference chain, never the image.
+    if (!this.videoOn || frame.timestamp < 0) {
       frame.close();
       return;
     }
@@ -1664,35 +1719,30 @@ export class YumeStream {
     this.frames.push({ frame, tsUs: frame.timestamp, durUs });
   }
 
-  /** Ask the server to use `index` from the current playback position on. */
+  /** Switch the video pump to `index` from the current playback position on. */
   private sendRendition(index: number): void {
     this.targetRendition = index;
     const posUs = this.positionUs;
-    const time = Math.min(Math.max(0, posUs / 1_000_000), Math.max(0, this.duration - 0.05));
     const hasVideo = this.videoRendition !== null;
     const switching = hasVideo && index !== this.videoRendition;
     if (switching) this.startQualitySwitch(index);
     else this.cancelQualitySwitch();
-    if (hasVideo) {
-      // The server restarts video from this position: old packets and
+    if (hasVideo || this.videoOn) {
+      // Restart the video pump locally from this position: old packets and
       // old-rendition data do not count for the new buffer.
       this.pendingRendition = true;
       this.videoPackets = [];
       this.mediaEndUs.video = posUs;
       this.renditionEndUs = posUs;
       this.abr.resetMedia();
+      if (this.videoOn) this.startVideoPump(posUs);
       if (this.playbackState === 'playing' && this.heldPositionUs === null) {
         // Hold audio/clock until the new rendition buffer fills, so the
         // picture does not jump to a late frame.
         this.beginHold(posUs, switching ? 'quality-switch' : 'buffering', this.bufferDetail(posUs));
       }
     }
-    if (this.playbackState === 'playing') {
-      // Report the held playhead first, so the server starts the new
-      // rendition at the exact position where the player waits.
-      this.sendProgress();
-    }
-    this.transport?.send({ type: 'selectRendition', index, time });
+    if (this.playbackState === 'playing') this.sendProgress();
   }
 
   private startQualitySwitch(rendition: number): void {
@@ -1750,6 +1800,12 @@ export class YumeStream {
 
   private resetMedia(): void {
     this.mediaGeneration++;
+    this.videoPumpToken++;
+    this.audioPumpToken++;
+    this.videoPumpFinished = false;
+    this.audioPumpFinished = false;
+    this.audioEndQueued = false;
+    this.pumpErrorText = null;
     this.heldPositionUs = null;
     this.holdStartedMs = 0;
     this.cancelQualitySwitch();
@@ -1788,6 +1844,304 @@ export class YumeStream {
     this.abr.resetMedia();
     this.endedReceived = false;
     this.endedEmitted = false;
+  }
+
+  // ---- HLS media pumps (video and audio) ----
+
+  private pumpLeadUs(): number {
+    return this.playbackState === 'playing' ? PLAYING_LEAD_US : PAUSED_LEAD_US;
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private nextRun(runs: TrackRun[], cursorUs: number): TrackRun | null {
+    for (const run of runs) {
+      if (Math.round(run.outputEnd * 1_000_000) <= cursorUs + 1) continue;
+      return run;
+    }
+    return null;
+  }
+
+  private hasAudioRuns(): boolean {
+    const info = this.info;
+    if (!info || info.audioRuns.length === 0) return false;
+    const ids = new Set(info.audioRuns.map((run) => run.sourceId));
+    return info.attributes.sources.some(
+      (source) => ids.has(source.id) && typeof source.audioUri === 'string' && source.audioUri.length > 0 && source.audio !== null,
+    );
+  }
+
+  private reportPumpError(err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message === this.pumpErrorText) return;
+    this.pumpErrorText = message;
+    this.emit('error', new Error(`Media fetch failed: ${message}`));
+  }
+
+  /** Mark the stream ended once the pumps reached the plan end and report audio end. */
+  private updateEnded(): void {
+    const audioDone = this.audioPumpFinished || !this.hasAudioRuns();
+    const videoDone = this.videoPumpFinished || !this.videoOn;
+    if (!audioDone || !videoDone) return;
+    this.endedReceived = true;
+    if (this.audioPumpFinished && !this.audioEndQueued) {
+      this.audioEndQueued = true;
+      this.enqueueAudio({ kind: 'end' });
+    }
+  }
+
+  /** Start both pumps from `startUs` (on connect, seek, full info reset). */
+  private startPumps(startUs: number): void {
+    this.videoPumpToken++;
+    this.audioPumpToken++;
+    this.pumpErrorText = null;
+    this.audioEndQueued = false;
+    if (this.videoOn) {
+      this.videoPumpFinished = false;
+      this.startVideoPump(startUs);
+    } else {
+      this.videoPumpFinished = true;
+    }
+    if (this.hasAudioRuns()) {
+      this.audioPumpFinished = false;
+      this.startAudioPump(startUs);
+    } else {
+      this.audioPumpFinished = true;
+    }
+    this.updateEnded();
+  }
+
+  private startVideoPump(startUs: number): void {
+    const token = ++this.videoPumpToken;
+    void this.runVideoPump(token, startUs);
+  }
+
+  private startAudioPump(startUs: number): void {
+    const token = ++this.audioPumpToken;
+    void this.runAudioPump(token, startUs);
+  }
+
+  private async runVideoPump(token: number, startUs: number): Promise<void> {
+    const info = this.info;
+    if (!info) return;
+    const epoch = this.currentEpoch;
+    const alive = (): boolean =>
+      !this.destroyed && token === this.videoPumpToken && epoch === this.currentEpoch && this.videoOn;
+    const sources = new Map(info.attributes.sources.map((source) => [source.id, source]));
+    const renditions = info.attributes.renditions;
+    const fixedRendition =
+      this.targetRendition ?? this.videoRendition ?? renditions[renditions.length - 1]?.index ?? 0;
+    const planEndUs = Math.round(info.attributes.duration * 1_000_000);
+    let cursorUs = Math.max(0, startUs);
+    let key = '';
+    let prerollSeq = 0;
+    try {
+      while (alive()) {
+        if (cursorUs >= planEndUs - 1000) break;
+        const run = this.nextRun(info.videoRuns, cursorUs);
+        if (!run) break;
+        const runStartUs = Math.round(run.outputStart * 1_000_000);
+        const runEndUs = Math.round(run.outputEnd * 1_000_000);
+        if (cursorUs < runStartUs) {
+          cursorUs = runStartUs;
+          key = '';
+        }
+        if (cursorUs >= runEndUs) {
+          cursorUs = runEndUs;
+          continue;
+        }
+        const leadUs = this.pumpLeadUs();
+        if (cursorUs >= this.positionUs + leadUs) {
+          await this.sleep(PUMP_IDLE_MS);
+          continue;
+        }
+        const source = sources.get(run.sourceId);
+        const variant =
+          source?.renditions.find((r) => r.index === fixedRendition) ??
+          [...(source?.renditions ?? [])].sort((a, b) => b.index - a.index)[0];
+        if (!source || !variant) {
+          cursorUs = runEndUs;
+          key = '';
+          continue;
+        }
+        const playlist = await this.loader.playlist(variant.uri);
+        if (!alive()) return;
+        const srcAtCursor = run.sourceIn + (cursorUs - runStartUs) / 1_000_000;
+        const segment = playlist.segments[segmentAt(playlist, srcAtCursor)]!;
+        const segOutStartUs = runStartUs + Math.round((segment.start - run.sourceIn) * 1_000_000);
+        const segOutEndUs = runStartUs + Math.round((segment.end - run.sourceIn) * 1_000_000);
+        if (segOutEndUs <= cursorUs + 1) {
+          // Source playlist ends slightly before the plan run end (duration
+          // rounding): this run has no more media.
+          cursorUs = runEndUs;
+          key = '';
+          continue;
+        }
+        if (segOutStartUs >= this.positionUs + leadUs) {
+          await this.sleep(PUMP_IDLE_MS);
+          continue;
+        }
+        const init = await this.loader.init(playlist);
+        if (!alive()) return;
+        if (!init.video) {
+          cursorUs = Math.max(cursorUs + 1, runEndUs);
+          key = '';
+          continue;
+        }
+        const bytes = await this.loader.segment(segment.uri);
+        if (!alive()) return;
+        const { video } = demuxSegment(bytes, init);
+        const runKey = `${run.sourceId}:${variant.index}`;
+        if (key !== runKey) {
+          key = runKey;
+          const configTs = Math.max(runStartUs, cursorUs);
+          this.emitVideoConfig(init.video.avcC, configTs, variant.index);
+          if (!alive()) return;
+        }
+        const runSourceInUs = Math.round(run.sourceIn * 1_000_000);
+        let advanceUs = segOutEndUs;
+        for (const sample of video) {
+          const mappedStartUs = runStartUs + (sample.timestampUs - runSourceInUs);
+          const mappedEndUs = mappedStartUs + sample.durationUs;
+          if (mappedStartUs >= runEndUs - 1) break;
+          if (mappedEndUs <= runStartUs + 1) continue;
+          if (mappedEndUs > advanceUs) advanceUs = mappedEndUs;
+          if (mappedStartUs < runStartUs - 1 || mappedEndUs <= cursorUs + 1) {
+            // Decode-only pre-roll: keep the decoder reference chain, drop the frame.
+            prerollSeq++;
+            this.emitVideoSample(sample.data, -prerollSeq, 0, sample.keyframe);
+          } else {
+            this.emitVideoSample(sample.data, mappedStartUs, sample.durationUs, sample.keyframe);
+          }
+        }
+        const nextCursor = Math.min(runEndUs, Math.max(cursorUs + 1, advanceUs));
+        if (nextCursor <= cursorUs || nextCursor >= runEndUs - 1) {
+          cursorUs = runEndUs;
+          key = '';
+        } else {
+          cursorUs = nextCursor;
+        }
+        await this.sleep(0);
+      }
+      if (alive()) {
+        this.videoPumpFinished = true;
+        this.updateEnded();
+      }
+    } catch (err) {
+      if (!alive()) return;
+      this.reportPumpError(err);
+      await this.sleep(400);
+      if (alive()) this.startVideoPump(cursorUs);
+    }
+  }
+
+  private async runAudioPump(token: number, startUs: number): Promise<void> {
+    const info = this.info;
+    if (!info) return;
+    const epoch = this.currentEpoch;
+    const alive = (): boolean => !this.destroyed && token === this.audioPumpToken && epoch === this.currentEpoch;
+    const sources = new Map(info.attributes.sources.map((source) => [source.id, source]));
+    const planEndUs = Math.round(info.attributes.duration * 1_000_000);
+    let cursorUs = Math.max(0, startUs);
+    let key = '';
+    try {
+      while (alive()) {
+        if (cursorUs >= planEndUs - 1000) break;
+        const run = this.nextRun(info.audioRuns, cursorUs);
+        if (!run) break;
+        const runStartUs = Math.round(run.outputStart * 1_000_000);
+        const runEndUs = Math.round(run.outputEnd * 1_000_000);
+        if (cursorUs < runStartUs) {
+          cursorUs = runStartUs;
+          key = '';
+        }
+        if (cursorUs >= runEndUs) {
+          cursorUs = runEndUs;
+          continue;
+        }
+        const leadUs = this.pumpLeadUs();
+        if (cursorUs >= this.positionUs + leadUs) {
+          await this.sleep(PUMP_IDLE_MS);
+          continue;
+        }
+        const source = sources.get(run.sourceId);
+        const audioAttrs = source?.audio ?? null;
+        const audioUri = source?.audioUri ?? null;
+        if (!source || !audioUri || !audioAttrs) {
+          cursorUs = runEndUs;
+          key = '';
+          continue;
+        }
+        const playlist = await this.loader.playlist(audioUri);
+        if (!alive()) return;
+        const srcAtCursor = run.sourceIn + (cursorUs - runStartUs) / 1_000_000;
+        const segment = playlist.segments[segmentAt(playlist, srcAtCursor)]!;
+        const segOutStartUs = runStartUs + Math.round((segment.start - run.sourceIn) * 1_000_000);
+        const segOutEndUs = runStartUs + Math.round((segment.end - run.sourceIn) * 1_000_000);
+        if (segOutEndUs <= cursorUs + 1) {
+          // Source playlist ends slightly before the plan run end (duration
+          // rounding): this run has no more media.
+          cursorUs = runEndUs;
+          key = '';
+          continue;
+        }
+        if (segOutStartUs >= this.positionUs + leadUs) {
+          await this.sleep(PUMP_IDLE_MS);
+          continue;
+        }
+        const init = await this.loader.init(playlist);
+        if (!alive()) return;
+        if (!init.audio) {
+          cursorUs = Math.max(cursorUs + 1, runEndUs);
+          key = '';
+          continue;
+        }
+        const bytes = await this.loader.segment(segment.uri);
+        if (!alive()) return;
+        const { audio } = demuxSegment(bytes, init);
+        const runKey = `${run.sourceId}:${init.audio.codec}`;
+        if (key !== runKey) {
+          key = runKey;
+          const configTs = Math.max(runStartUs, cursorUs);
+          this.emitAudioConfig(init.audio.audioSpecificConfig, configTs, {
+            codec: init.audio.codec,
+            sampleRate: init.audio.sampleRate,
+            channels: init.audio.channels,
+          });
+          if (!alive()) return;
+        }
+        const runSourceInUs = Math.round(run.sourceIn * 1_000_000);
+        let advanceUs = segOutEndUs;
+        for (const sample of audio) {
+          const mappedStartUs = runStartUs + (sample.timestampUs - runSourceInUs);
+          const mappedEndUs = mappedStartUs + sample.durationUs;
+          if (mappedStartUs >= runEndUs - 1) break;
+          if (mappedStartUs < runStartUs - 1) continue;
+          if (mappedEndUs <= cursorUs + 1) continue;
+          this.emitAudioSample(sample.data, mappedStartUs, sample.durationUs);
+          if (mappedEndUs > advanceUs) advanceUs = mappedEndUs;
+        }
+        const nextCursor = Math.min(runEndUs, Math.max(cursorUs + 1, advanceUs));
+        if (nextCursor <= cursorUs || nextCursor >= runEndUs - 1) {
+          cursorUs = runEndUs;
+          key = '';
+        } else {
+          cursorUs = nextCursor;
+        }
+        await this.sleep(0);
+      }
+      if (alive()) {
+        this.audioPumpFinished = true;
+        this.updateEnded();
+      }
+    } catch (err) {
+      if (!alive()) return;
+      this.reportPumpError(err);
+      await this.sleep(400);
+      if (alive()) this.startAudioPump(cursorUs);
+    }
   }
 
   // ---- Playback loops ----

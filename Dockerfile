@@ -1,4 +1,4 @@
-# Yume-Stream demo image: Node.js 24, ffmpeg (libx264 + libopus), Chromium.
+# Yume-Stream demo image: Node.js 24, ffmpeg (libx264 + AAC), Chromium.
 # Build:  docker build -t yume-stream .
 # Run:    docker run --rm -p 8080:8080 -p 8081:8081 yume-stream
 # Open:   http://localhost:8081

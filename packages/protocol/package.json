@@ -1,7 +1,7 @@
 {
   "name": "@yume-stream/protocol",
   "version": "0.1.0",
-  "description": "Shared types, timeline rules, binary packet format and control messages for Yume-Stream.",
+  "description": "Shared types, timeline rules, stream attributes and JSON control messages for Yume-Stream.",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",

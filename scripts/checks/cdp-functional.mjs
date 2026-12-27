@@ -327,25 +327,25 @@ try {
     void before;
   }
 
-  // 8. Seek: epoch bump, playhead jumps, playback resumes, frame rendered
+  // 8. Seek: local refetch, playhead jumps, playback resumes, frame rendered (same epoch)
   {
     await events();
     const s0 = await snapshot();
     await c.evaluate('window.__yume.seek(5)');
     const seek5 = await waitUntil('seek to 5 s resumes', async () => {
       const s = await snapshot();
-      return s.epoch > s0.epoch && s.state === 'playing' && !s.buffering && s.stalled === null && s.pos >= 4.5 && s.pos <= 8 ? s : null;
+      return s.epoch === s0.epoch && s.state === 'playing' && !s.buffering && s.stalled === null && s.pos >= 4.5 && s.pos <= 8 ? s : null;
     }, 15000);
-    check('seek to 5 s: new epoch, position near 5, playing', !!seek5 && seek5.renderedTs !== null, seek5 && `epoch=${s0.epoch}->${seek5.epoch} pos=${seek5.pos} renderedTs=${seek5.renderedTs}`);
+    check('seek to 5 s: same epoch, position near 5, playing', !!seek5 && seek5.epoch === s0.epoch && seek5.renderedTs !== null, seek5 && `epoch=${s0.epoch}->${seek5.epoch} pos=${seek5.pos} renderedTs=${seek5.renderedTs}`);
     await sleep(1200);
     const s1 = await snapshot();
-    check('seek to 5 s: playback moves forward', s1.pos > seek5.pos + 0.5, `pos=${seek5.pos} -> ${s1.pos}`);
+    check('seek to 5 s: playback moves forward with matching frame', s1.pos > seek5.pos + 0.5 && Math.abs(s1.renderedTs - s1.pos * 1e6) < 1_000_000, `pos=${seek5.pos} -> ${s1.pos} renderedTs=${s1.renderedTs}`);
     await c.evaluate('window.__yume.seek(20)');
     const seek20 = await waitUntil('seek to 20 s resumes', async () => {
       const s = await snapshot();
-      return s.epoch > s1.epoch && s.state === 'playing' && !s.buffering && s.stalled === null && s.pos >= 19.5 && s.pos <= 24 ? s : null;
+      return s.epoch === s1.epoch && s.state === 'playing' && !s.buffering && s.stalled === null && s.pos >= 19.5 && s.pos <= 24 ? s : null;
     }, 15000);
-    check('seek to 20 s: new epoch, position near 20, playing', !!seek20, seek20 && `epoch=${s1.epoch}->${seek20.epoch} pos=${seek20.pos}`);
+    check('seek to 20 s: same epoch, position near 20, playing', !!seek20, seek20 && `epoch=${s1.epoch}->${seek20.epoch} pos=${seek20.pos}`);
     const ev = await events();
     check('seek: no errors', ev.filter((e) => e.k === 'error').length === 0, JSON.stringify(ev.filter((e) => e.k === 'error')));
   }
@@ -392,7 +392,7 @@ try {
     await c.evaluate('window.__yume.seek(37.5)');
     await waitUntil('seek near end resumes', async () => {
       const s = await snapshot();
-      return s.epoch > s0.epoch && s.state === 'playing' && s.pos >= 37.2 ? s : null;
+      return s.epoch === s0.epoch && s.state === 'playing' && s.pos >= 37.2 ? s : null;
     }, 15000);
     const ended = await waitUntil('stream ends', async () => {
       const s = await snapshot();
@@ -405,7 +405,7 @@ try {
       const s = await snapshot();
       return s.state === 'playing' && !s.buffering && s.stalled === null && s.pos < 4 ? s : null;
     }, 20000);
-    check('end: play restarts from the beginning', !!restart && restart.pos < 4 && restart.epoch > ended.epoch, restart && `pos=${restart.pos} epoch=${ended.epoch}->${restart.epoch}`);
+    check('end: play restarts from the beginning', !!restart && restart.pos < 4 && restart.epoch === ended.epoch, restart && `pos=${restart.pos} epoch=${ended.epoch}->${restart.epoch}`);
     const ev2 = await events();
     check('end/restart: no errors', ev2.filter((e) => e.k === 'error').length === 0, JSON.stringify(ev2.filter((e) => e.k === 'error')));
   }

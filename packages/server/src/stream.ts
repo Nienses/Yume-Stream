@@ -1,5 +1,9 @@
 /**
  * Stream state shared between the server and its sessions.
+ *
+ * Sources are HLS VOD packages on a CDN. The server never downloads them:
+ * the owner gives the metadata and the playlist URLs; the server only keeps
+ * the plan (timeline, interrupts, mutes) and tells clients what changed.
  */
 
 import type {
@@ -13,28 +17,44 @@ import type {
   VideoInterruptRule,
   VideoTrackAttributes,
 } from '@yume-stream/protocol';
-import type { StreamMediaCache } from './cache.js';
 import { buildInterruptInfos, type EffectivePlan } from './plan.js';
-import type { ProbedSource } from './probe.js';
 
-export interface RegisteredSource {
-  id: string;
-  kind: 'file';
-  path: string;
-  label?: string;
-  probe: ProbedSource;
-}
-
-/** One step of the stream's rendition ladder. */
-export interface RenditionSpec {
+/** One HLS variant of a source (video playlist URL and its stream properties). */
+export interface SourceRenditionMedia {
   index: number;
   width: number;
   height: number;
-  /** ffmpeg bitrate text for the video encoder, e.g. "1500k". */
-  videoBitrate: string;
   /** Total target bitrate in bits per second (video + audio). */
   bitrate: number;
-  /** WebCodecs codec string of the H.264 output, e.g. "avc1.64001e". */
+  /** WebCodecs codec string of this variant's H.264 video, e.g. "avc1.64001f". */
+  codec: string;
+  /** HLS media playlist (m3u8) URL. */
+  uri: string;
+}
+
+/** A registered CDN source: metadata plus the HLS URLs clients fetch. */
+export interface RegisteredSource {
+  id: string;
+  kind: 'hls';
+  label?: string;
+  /** Duration of the source media in seconds. */
+  duration: number;
+  video: VideoTrackAttributes;
+  audio: AudioTrackAttributes | null;
+  /** Renditions, lowest quality first (index = position). */
+  renditions: SourceRenditionMedia[];
+  /** HLS media playlist (m3u8) URL of the audio, or null when the source has no audio. */
+  audioUri: string | null;
+}
+
+/** One step of the stream's rendition ladder. */
+export interface StreamRendition {
+  index: number;
+  width: number;
+  height: number;
+  /** Total target bitrate in bits per second (video + audio). */
+  bitrate: number;
+  /** WebCodecs codec string of the H.264 video, e.g. "avc1.64001f". */
   codec: string;
 }
 
@@ -43,59 +63,43 @@ export interface SubtitleTrack {
   label: string;
   language: string;
   format: SubtitleFormat;
-  /** Full track file as UTF-8 text. */
-  data: string;
+  /** URL of the subtitle file on the CDN (text). */
+  uri: string;
 }
 
 export interface StreamDefinition {
   id: string;
   mainSourceId: string;
   title?: string;
-  /** Seconds between forced keyframes and known interrupt points. */
-  gopSeconds: number;
-  /** Target audio bitrate, e.g. "128k". */
-  audioBitrate: string;
-  /** Quality ladder, lowest quality first. */
-  renditions: RenditionSpec[];
+  /** Quality ladder, lowest quality first. Derived from the main source. */
+  renditions: StreamRendition[];
   /** Subtitle tracks registered on the stream, in the order given by the owner. */
   subtitles: SubtitleTrack[];
 }
 
-/** Everything a session needs: the stream definition, its shared media caches and its rules. */
+/** Everything a session needs: the stream definition and its rules. */
 export interface StreamRuntime {
   definition: StreamDefinition;
-  /** Segment cache per source, shared by all sessions of the stream. */
-  sourceCaches: Map<string, StreamMediaCache>;
   /** Persistent video-level interrupt rules. */
   videoRules: VideoInterruptRule[];
 }
 
-/** Parse "1500k", "2M" or "1500000" into bits per second. */
-export function parseBitrate(text: string): number {
-  const match = /^(\d+(?:\.\d+)?)\s*([kKmM]?)$/.exec(text.trim());
-  if (!match) return 0;
-  const value = Number(match[1]);
-  const unit = match[2]?.toLowerCase();
-  if (unit === 'k') return Math.round(value * 1000);
-  if (unit === 'm') return Math.round(value * 1_000_000);
-  return Math.round(value);
-}
-
 export function sourceAttributes(source: RegisteredSource): SourceAttributes {
-  const p = source.probe;
   return {
     id: source.id,
-    kind: 'file',
-    duration: p.duration,
+    kind: 'hls',
+    duration: source.duration,
     ...(source.label !== undefined ? { label: source.label } : {}),
-    video: { codec: p.video.codec, width: p.video.width, height: p.video.height, frameRate: p.video.frameRate },
-    ...(p.audio ? { audio: { codec: 'opus' as const, sampleRate: 48000 as const, channels: p.audio.channels } } : {}),
+    video: source.video,
+    audio: source.audio,
+    renditions: source.renditions.map((r) => ({ index: r.index, uri: r.uri })),
+    audioUri: source.audioUri,
   };
 }
 
 /**
  * Build the stream description for one epoch at timeline position `startTime`.
- * The timeline, duration, mutes and interrupts come from the effective plan.
+ * The timeline, duration, mutes, runs and interrupts come from the plan.
  */
 export function buildStreamInfo(
   stream: StreamDefinition,
@@ -105,16 +109,15 @@ export function buildStreamInfo(
   epoch: number,
   startTime: number,
 ): StreamInfo {
-  const p = source.probe;
   const top = stream.renditions[stream.renditions.length - 1]!;
   const video: VideoTrackAttributes = {
     codec: top.codec,
     width: top.width,
     height: top.height,
-    frameRate: p.video.frameRate,
+    frameRate: source.video.frameRate,
   };
-  const audio: AudioTrackAttributes | null = p.audio
-    ? { codec: 'opus', sampleRate: 48000, channels: 2 }
+  const audio: AudioTrackAttributes | null = source.audio
+    ? { codec: source.audio.codec, sampleRate: source.audio.sampleRate, channels: source.audio.channels }
     : null;
   const renditions: RenditionAttributes[] = stream.renditions.map((r) => ({
     index: r.index,
@@ -142,12 +145,13 @@ export function buildStreamInfo(
     label: track.label,
     language: track.language,
     format: track.format,
+    uri: track.uri,
   }));
   const attributes: StreamAttributes = {
     streamId: stream.id,
     epoch,
     duration: plan.duration,
-    originalDuration: p.duration,
+    originalDuration: source.duration,
     startTime,
     video,
     audio,
@@ -160,5 +164,7 @@ export function buildStreamInfo(
     timeline: plan.pieces,
     interrupts: buildInterruptInfos(plan, startTime),
     mutes: plan.mutes,
+    videoRuns: plan.videoRuns,
+    audioRuns: plan.audioRuns,
   };
 }

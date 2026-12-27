@@ -7,7 +7,6 @@
 import type {
   StreamInfo,
   SubtitleFormat,
-  SubtitleMessage,
   SubtitleTrackAttributes,
   SubtitleTrackId,
   TimelinePiece,
@@ -46,8 +45,8 @@ export interface SubtitleControllerHooks {
   assCanvas: HTMLCanvasElement;
   style: SubtitleStyle;
   octopus?: OctopusOptions;
-  /** Send a `requestSubtitle` message to the server. */
-  requestTrack: (trackId: SubtitleTrackId) => void;
+  /** Fetch the full subtitle file text of a track from its CDN URL. */
+  requestTrack: (trackId: SubtitleTrackId) => Promise<string>;
   emitTrack: (event: SubtitleTrackEvent) => void;
   emitCue: (event: SubtitleCueEvent) => void;
   emitError: (error: Error) => void;
@@ -146,22 +145,22 @@ export class SubtitleController {
     await this.ensureLoaded(trackId);
   }
 
-  /** A `subtitle` message arrived from the server. */
-  onSubtitleMessage(message: SubtitleMessage): void {
+  /** Subtitle track text arrived (from its CDN URL). */
+  acceptTrack(trackId: SubtitleTrackId, format: SubtitleFormat, data: string): void {
     if (this.destroyed) return;
     const loaded: LoadedTrack = {
-      format: message.format,
-      data: message.data,
-      cues: parseSubtitleData(message.format, message.data),
+      format,
+      data,
+      cues: parseSubtitleData(format, data),
     };
-    this.loaded.set(message.trackId, loaded);
-    if (this.selected === message.trackId) {
+    this.loaded.set(trackId, loaded);
+    if (this.selected === trackId) {
       this.recomputeOutputCues();
       this.activeKey = '';
-      this.hooks.emitTrack({ trackId: message.trackId, format: message.format, loaded: true });
-      this.activateTrack(message.trackId, loaded);
+      this.hooks.emitTrack({ trackId, format, loaded: true });
+      this.activateTrack(trackId, loaded);
     }
-    this.resolveWaiting(message.trackId);
+    this.resolveWaiting(trackId);
   }
 
   /** Cues of a track on the current effective timeline. Loads the track when needed. */
@@ -332,7 +331,27 @@ export class SubtitleController {
       const list = this.waiting.get(trackId) ?? [];
       list.push({ resolve, reject });
       this.waiting.set(trackId, list);
-      if (list.length === 1) this.hooks.requestTrack(trackId);
+      if (list.length === 1) {
+        const track = this.tracks.find((entry) => entry.id === trackId);
+        if (!track) {
+          this.waiting.delete(trackId);
+          reject(new Error(`No subtitle track "${trackId}" in this stream`));
+          return;
+        }
+        this.hooks.requestTrack(trackId).then(
+          (text) => {
+            if (this.destroyed) return;
+            this.acceptTrack(track.id, track.format, text);
+          },
+          (err: unknown) => {
+            const error = err instanceof Error ? err : new Error(String(err));
+            const waiters = this.waiting.get(trackId);
+            this.waiting.delete(trackId);
+            for (const waiter of waiters ?? []) waiter.reject(error);
+            this.hooks.emitError(error);
+          },
+        );
+      }
     });
   }
 

@@ -1,7 +1,7 @@
 {
   "name": "@yume-stream/server",
   "version": "0.1.0",
-  "description": "Yume-Stream Node.js server: HTTP + WebSocket stream server, ffmpeg transcoding and interrupt engine.",
+  "description": "Yume-Stream Node.js controller server: HTTP + WebSocket control, stream plan, interrupts and sessions. Media is served by a CDN.",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",

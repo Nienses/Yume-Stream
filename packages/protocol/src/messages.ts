@@ -1,14 +1,19 @@
-import type { StreamInfo, SubtitleFormat } from './attributes.js';
-import type { InterruptId, SessionId, StreamId, SubtitleTrackId } from './ids.js';
+import type { StreamInfo } from './attributes.js';
+import type { InterruptId, SessionId, StreamId } from './ids.js';
 import type { Instruction, InterruptInfo, SessionSchedule } from './timeline.js';
 
 /**
  * Control messages (JSON text frames).
  * Every message has a `type` field. Client messages are defined by
  * ClientMessage, server messages by ServerMessage.
+ *
+ * The WebSocket carries control only. Media (HLS playlists and fMP4
+ * segments) comes from the CDN URLs listed in the stream info; the client
+ * fetches and decodes it locally. The server is a controller: it keeps the
+ * plan (timeline, interrupts, mutes) and sends plan changes.
  */
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 /** Client -> server: open a stream session. */
 export interface HelloMessage {
@@ -19,25 +24,6 @@ export interface HelloMessage {
   token?: string;
   /** Start position on the effective timeline, in seconds. */
   startTime?: number;
-}
-
-/** Client -> server: jump to a time on the effective timeline. */
-export interface SeekMessage {
-  type: 'seek';
-  time: number;
-}
-
-/** Client -> server: pick a rendition, or null for automatic (ABR). */
-export interface SelectRenditionMessage {
-  type: 'selectRendition';
-  /** Rendition index from StreamAttributes.renditions, or null for the automatic default. */
-  index: number | null;
-  /**
-   * Position on the effective timeline, in seconds, where the new rendition
-   * should start. The client sends its current playback position. When it is
-   * omitted, the server uses its current video position.
-   */
-  time?: number;
 }
 
 /** Client -> server: install, append or clear this session's interrupt instructions. */
@@ -52,32 +38,26 @@ export interface CancelInstructionMessage {
   id: InterruptId;
 }
 
-/** Client -> server: request a subtitle track's data. */
-export interface RequestSubtitleMessage {
-  type: 'requestSubtitle';
-  trackId: SubtitleTrackId;
-}
-
 /**
- * Client -> server: playback progress, used for flow control.
- * The server sends media only up to `time` plus a small lead, so a client
- * that stops or pauses is not flooded with data.
+ * Client -> server: playback progress, used to place late instructions.
+ * The client reports where it is playing and how much media it has buffered
+ * ahead; a plan change that arrives mid-stream applies from the buffer
+ * frontier on, so buffered media stays valid and nothing seeks back.
  */
 export interface ProgressMessage {
   type: 'progress';
   /** Current position on the effective timeline, in seconds. */
   time: number;
-  /** True while playback is paused (the server keeps a smaller lead). */
+  /** True while playback is paused. */
   paused?: boolean;
+  /** End of the media buffered ahead on the effective timeline, in seconds. */
+  buffered?: number;
 }
 
 export type ClientMessage =
   | HelloMessage
-  | SeekMessage
-  | SelectRenditionMessage
   | ScheduleMessage
   | CancelInstructionMessage
-  | RequestSubtitleMessage
   | ProgressMessage;
 
 /** Server -> client: session accepted. */
@@ -101,29 +81,15 @@ export interface InterruptMessage {
 }
 
 /**
- * Server -> client: the plan changed for future media without a reset.
- * Used for a mid-stream interrupt: media already sent/buffered stays valid,
- * the client keeps its decoders, queues and position, and only the stream
- * info and epoch are replaced. New packets carry the new epoch.
+ * Server -> client: the plan changed without a reset.
+ * Used for a mid-stream interrupt: media already fetched/buffered stays
+ * valid, the client keeps its decoders, queues and position, and only the
+ * stream info and epoch are replaced. The client applies the new runs from
+ * its buffer frontier on.
  */
 export interface PlanMessage {
   type: 'plan';
   info: StreamInfo;
-}
-
-/** Server -> client: subtitle track data. ASS goes to SubtitlesOctopus, SRT/VTT to the built-in renderer. */
-export interface SubtitleMessage {
-  type: 'subtitle';
-  trackId: SubtitleTrackId;
-  format: SubtitleFormat;
-  /** Full track file as text (ASS/SSA, SRT or WebVTT). */
-  data: string;
-}
-
-/** Server -> client: the encoder reached the end of the stream for this epoch. */
-export interface EndMessage {
-  type: 'end';
-  epoch: number;
 }
 
 /** Server -> client: error report. */
@@ -133,14 +99,7 @@ export interface ErrorMessage {
   message: string;
 }
 
-export type ServerMessage =
-  | WelcomeMessage
-  | InfoMessage
-  | PlanMessage
-  | InterruptMessage
-  | SubtitleMessage
-  | EndMessage
-  | ErrorMessage;
+export type ServerMessage = WelcomeMessage | InfoMessage | PlanMessage | InterruptMessage | ErrorMessage;
 
 /** Parse a JSON control frame into a client message; returns null on bad input. */
 export function parseClientMessage(text: string): ClientMessage | null {

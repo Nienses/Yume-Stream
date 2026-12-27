@@ -255,6 +255,7 @@ const snap = () =>
     filter: p.filter, diagFilter: d.filter, lastRender: d.lastRenderAgeMs,
     subtitleTrack: p.subtitleTrack, subtitleLoaded: p.subtitleTrackLoaded,
     activeCues: p.getActiveCues().map((x) => x.text),
+    renderedTs: p.renderedFrame ? p.renderedFrame.tsUs : null,
     err: d.lastError,
     canvasW: document.querySelector('#video').width, canvasH: document.querySelector('#video').height,
   }; })()`);
@@ -264,9 +265,12 @@ async function seekWait(t, label) {
   await c.evaluate(`window.__yume.seek(${t})`);
   const s = await waitUntil(label ?? `seek ${t}`, async () => {
     const x = await snap();
-    if (!x || x.epoch <= (before?.epoch ?? 0)) return null;
-    if (Math.abs(x.pos - t) > 0.2) return null;
-    if (x.lastRender === null) return null;
+    // Local seek: the epoch does not change; the position jumps and a frame
+    // for the new position is rendered.
+    if (!x || x.epoch !== (before?.epoch ?? 0)) return null;
+    if (Math.abs(x.pos - t) > 0.35) return null;
+    if (x.lastRender === null || x.renderedTs === null) return null;
+    if (Math.abs(x.renderedTs / 1e6 - x.pos) > 0.7) return null;
     return x;
   }, 20000);
   await sleep(250);

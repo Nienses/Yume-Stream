@@ -683,7 +683,8 @@ function checkWatchdog(d: YumeDiagnostics, summary: string): void {
   }
 
   // Video image: on a visible page a playing stream must render new frames.
-  if (playing && d.visibility === 'visible') {
+  // With video disabled the picture intentionally holds its last frame.
+  if (playing && d.visibility === 'visible' && d.videoEnabled) {
     const renderAge = d.lastRenderAgeMs;
     const noFrameYet = renderAge === null && now - stateSinceMs > 2500;
     const frozen = noFrameYet || (renderAge !== null && renderAge > 1500);
@@ -700,7 +701,7 @@ function checkWatchdog(d: YumeDiagnostics, summary: string): void {
       videoFrozenLogged = false;
       log(`video frames again (last render ${renderAge ?? 0}ms ago) | ${summary}`);
     }
-  } else if (!playing) {
+  } else {
     videoFrozenLogged = false;
   }
 

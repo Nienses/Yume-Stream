@@ -1,5 +1,5 @@
 import type { SourceId, StreamId, SubtitleTrackId } from './ids.js';
-import type { InterruptInfo, MuteInterval, TimelinePiece } from './timeline.js';
+import type { InterruptInfo, MuteInterval, TimelinePiece, TrackRun } from './timeline.js';
 
 /**
  * Stream and media attributes.
@@ -16,8 +16,9 @@ export interface VideoTrackAttributes {
 }
 
 export interface AudioTrackAttributes {
-  codec: 'opus';
-  sampleRate: 48000;
+  /** WebCodecs codec string, e.g. "mp4a.40.2" (AAC-LC). */
+  codec: string;
+  sampleRate: number;
   channels: number;
 }
 
@@ -28,6 +29,8 @@ export interface SubtitleTrackAttributes {
   label: string;
   language: string;
   format: SubtitleFormat;
+  /** URL of the subtitle file on the CDN (ASS/SSA, SRT or WebVTT text). */
+  uri: string;
 }
 
 /** One quality step in the shared rendition ladder. */
@@ -42,14 +45,26 @@ export interface RenditionAttributes {
   codec: string;
 }
 
+/** One HLS variant of a source, matching a rendition index of the stream ladder. */
+export interface SourceRenditionAttributes {
+  /** Rendition index of the stream ladder. */
+  index: number;
+  /** HLS media playlist (m3u8) URL of this rendition's video. */
+  uri: string;
+}
+
 /** What a registered source is, as reported to clients. */
 export interface SourceAttributes {
   id: SourceId;
-  kind: 'file';
+  kind: 'hls';
   duration: number;
   label?: string;
   video?: VideoTrackAttributes;
-  audio?: AudioTrackAttributes;
+  audio?: AudioTrackAttributes | null;
+  /** HLS video variant per stream rendition index (lowest index first). */
+  renditions: SourceRenditionAttributes[];
+  /** HLS media playlist (m3u8) URL of the source's audio, or null when it has no audio. */
+  audioUri?: string | null;
 }
 
 /** Complete description of a stream at one epoch. */
@@ -77,6 +92,10 @@ export interface StreamInfo {
   attributes: StreamAttributes;
   timeline: TimelinePiece[];
   interrupts: InterruptInfo[];
-  /** Ranges on the effective timeline where a track is muted (no media packets). */
+  /** Ranges on the effective timeline where a track is muted (no media). */
   mutes: MuteInterval[];
+  /** Video runs on the effective timeline (source id, source in-point), in output order. */
+  videoRuns: TrackRun[];
+  /** Audio runs on the effective timeline (source id, source in-point), in output order. */
+  audioRuns: TrackRun[];
 }

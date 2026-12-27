@@ -1,0 +1,26 @@
+{
+  "name": "@yume-stream/packager",
+  "version": "0.1.0",
+  "description": "Yume-Stream HLS packager: turns a media file into an HLS VOD package (m3u8 + fMP4 segments) for a CDN.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "yume-package": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

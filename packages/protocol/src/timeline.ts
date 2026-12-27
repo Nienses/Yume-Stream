@@ -97,6 +97,17 @@ export interface MuteInterval {
   end: number;
 }
 
+/** One contiguous range on the effective timeline where a track plays from one source. */
+export interface TrackRun {
+  track: TrackKind;
+  sourceId: SourceId;
+  /** Output timeline range, in seconds. */
+  outputStart: number;
+  outputEnd: number;
+  /** Source media time that plays at `outputStart`, in seconds. */
+  sourceIn: number;
+}
+
 /** A piece of the effective timeline after interrupts are applied. */
 export interface TimelinePiece {
   /** Piece index in playback order. */

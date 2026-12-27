@@ -1,13 +1,16 @@
 /**
- * YumeServer: HTTP + WebSocket server with streams and media sources.
- * See README.md for the overview.
+ * YumeServer: HTTP + WebSocket control server with streams and CDN sources.
+ *
+ * The server is a controller. It keeps the stream plan (timeline, interrupts,
+ * mutes) and sends control messages to clients. Media is HLS (m3u8 + fMP4)
+ * hosted on a CDN; the owner registers each source with its metadata and
+ * playlist URLs, and clients fetch and decode the media directly.
  */
 
-import { readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
-import { extname, resolve } from 'node:path';
 import type { Duplex } from 'node:stream';
 import type {
+  AudioTrackAttributes,
   Instruction,
   InterruptInfo,
   StreamId,
@@ -16,16 +19,12 @@ import type {
   SubtitleFormat,
   VideoInterruptRule,
 } from '@yume-stream/protocol';
-import { probeVideoCodec } from './encoder.js';
-import { buildPlan, buildInterruptInfos, validateInstruction, type SourceLookup } from './plan.js';
-import { probeFile } from './probe.js';
+import { buildInterruptInfos, buildPlan, validateInstruction, type SourceLookup } from './plan.js';
 import { StreamSession, type SessionHooks } from './session.js';
 import {
   buildStreamInfo,
-  parseBitrate,
   sourceAttributes,
   type RegisteredSource,
-  type RenditionSpec,
   type StreamDefinition,
   type StreamRuntime,
   type SubtitleTrack,
@@ -39,19 +38,30 @@ export interface YumeServerOptions {
   host?: string;
 }
 
+/** One HLS rendition variant of a source, as given by the owner. */
+export interface SourceRenditionInput {
+  width: number;
+  height: number;
+  /** Total target bitrate in bits per second (video + audio). */
+  bitrate: number;
+  /** WebCodecs codec string of the H.264 video, e.g. "avc1.64001f". */
+  codec: string;
+  /** HLS media playlist (m3u8) URL. */
+  uri: string;
+}
+
+/** Source metadata and CDN URLs passed to addSource. */
 export interface AddSourceOptions {
   /** Human-readable name shown to clients. */
   label?: string;
-}
-
-/** One step of the quality ladder passed to createStream. */
-export interface RenditionOption {
-  /** Target height in pixels. Default: main source height. */
-  height?: number;
-  /** Target width in pixels. Default: keeps the source aspect ratio. */
-  width?: number;
-  /** Target video bitrate, e.g. "1500k". Default: chosen from the height. */
-  videoBitrate?: string;
+  /** Source duration in seconds. */
+  duration: number;
+  video: { width: number; height: number; frameRate: number };
+  audio?: { codec: string; sampleRate: number; channels: number } | null;
+  /** Quality ladder, lowest quality first. */
+  renditions: SourceRenditionInput[];
+  /** HLS media playlist URL of the audio, or null when the source has no audio. */
+  audioUri?: string | null;
 }
 
 export interface CreateStreamOptions {
@@ -60,30 +70,20 @@ export interface CreateStreamOptions {
   /** Registered source ID that is the main video. */
   sourceId: string;
   title?: string;
-  /** Seconds between forced keyframes and known interrupt points. Default 2. */
-  gopSeconds?: number;
-  /** Target audio bitrate. Default "128k". */
-  audioBitrate?: string;
-  /**
-   * Quality ladder. Renditions are sorted from lowest to highest bitrate and
-   * get indexes in that order. When omitted, a ladder is built from the
-   * source height (1080p / 720p / 480p / 360p steps that fit the source).
-   */
-  renditions?: RenditionOption[];
-  /** Subtitle tracks for the stream. Files are local paths on the server. */
+  /** Subtitle tracks for the stream. Files are served by the CDN. */
   subtitles?: SubtitleTrackOption[];
 }
 
 export interface SubtitleTrackOption {
-  /** Track ID clients use in `requestSubtitle`. Default "sub-1", "sub-2", ... */
+  /** Track ID clients use in `setSubtitleTrack`. Default "sub-1", "sub-2", ... */
   id?: string;
   /** Human-readable name shown to clients. */
   label: string;
   /** Language code, e.g. "en" or "tr". */
   language: string;
-  /** Local path to an ASS/SSA, SRT or WebVTT subtitle file. */
-  file: string;
-  /** Format override; by default it comes from the file extension. */
+  /** URL of the ASS/SSA, SRT or WebVTT subtitle file. */
+  uri: string;
+  /** Format override; by default it comes from the URL extension. */
   format?: SubtitleFormat;
 }
 
@@ -137,7 +137,7 @@ export class YumeServer implements SessionHooks {
     return { host: this.options.host, port: this.port };
   }
 
-  /** Stop the server: close sessions, stop encoders and close the HTTP listener. */
+  /** Stop the server: close sessions and the HTTP listener. */
   async close(): Promise<void> {
     for (const session of [...this.sessions]) session.close();
     this.sessions.clear();
@@ -147,44 +147,102 @@ export class YumeServer implements SessionHooks {
     }
   }
 
-  /** Register a media file as a source. The file is probed with ffprobe. */
-  async addSource(id: string, filePath: string, options: AddSourceOptions = {}): Promise<SourceAttributes> {
+  /**
+   * Register a CDN media source (HLS VOD). The server only stores the given
+   * metadata and URLs; it never downloads media.
+   */
+  addSource(id: string, options: AddSourceOptions): SourceAttributes {
     if (this.sources.has(id)) throw new Error(`Source "${id}" already exists`);
-    const probe = await probeFile(filePath);
+    if (!options || typeof options !== 'object') throw new Error('Source options are required');
+    const duration = options.duration;
+    if (typeof duration !== 'number' || !Number.isFinite(duration) || duration <= 0) {
+      throw new Error(`Source "${id}": duration must be a positive number`);
+    }
+    const video = options.video;
+    if (
+      !video ||
+      !(video.width > 0) ||
+      !(video.height > 0) ||
+      !(video.frameRate > 0) ||
+      !Number.isFinite(video.frameRate)
+    ) {
+      throw new Error(`Source "${id}": video needs width, height and frameRate`);
+    }
+    if (!Array.isArray(options.renditions) || options.renditions.length === 0) {
+      throw new Error(`Source "${id}": at least one rendition is required`);
+    }
+    const renditions = options.renditions.map((r) => {
+      if (!r || !(r.width > 0) || !(r.height > 0) || !(r.bitrate > 0)) {
+        throw new Error(`Source "${id}": every rendition needs width, height and bitrate`);
+      }
+      if (typeof r.codec !== 'string' || r.codec.length === 0) {
+        throw new Error(`Source "${id}": every rendition needs an H.264 codec string`);
+      }
+      if (typeof r.uri !== 'string' || r.uri.length === 0) {
+        throw new Error(`Source "${id}": every rendition needs a playlist URI`);
+      }
+      return { width: r.width, height: r.height, bitrate: r.bitrate, codec: r.codec, uri: r.uri };
+    });
+    renditions.sort((a, b) => a.bitrate - b.bitrate || a.height - b.height || a.width - b.width);
+
+    let audio: AudioTrackAttributes | null = null;
+    if (options.audio) {
+      const a = options.audio;
+      if (
+        typeof a.codec !== 'string' ||
+        a.codec.length === 0 ||
+        !(a.sampleRate > 0) ||
+        !(a.channels > 0)
+      ) {
+        throw new Error(`Source "${id}": audio needs codec, sampleRate and channels`);
+      }
+      audio = { codec: a.codec, sampleRate: a.sampleRate, channels: a.channels };
+    }
+    const audioUri = typeof options.audioUri === 'string' && options.audioUri.length > 0 ? options.audioUri : null;
+    if (audio && !audioUri) {
+      throw new Error(`Source "${id}": an audio track needs an audioUri`);
+    }
+    const top = renditions[renditions.length - 1]!;
     const source: RegisteredSource = {
       id,
-      kind: 'file',
-      path: filePath,
-      probe,
+      kind: 'hls',
+      duration,
+      video: {
+        codec: top.codec,
+        width: video.width,
+        height: video.height,
+        frameRate: video.frameRate,
+      },
+      audio,
+      renditions: renditions.map((r, index) => ({ index, ...r })),
+      audioUri,
       ...(options.label !== undefined ? { label: options.label } : {}),
     };
     this.sources.set(id, source);
     return sourceAttributes(source);
   }
 
-  /** Create a stream on a registered source. Runs a tiny encode per rendition to learn its H.264 codec string. */
-  async createStream(options: CreateStreamOptions): Promise<StreamHandle> {
+  /** Create a stream on a registered source. The ladder comes from the source metadata. */
+  createStream(options: CreateStreamOptions): StreamHandle {
     if (this.streams.has(options.id)) throw new Error(`Stream "${options.id}" already exists`);
     const source = this.sources.get(options.sourceId);
     if (!source) throw new Error(`Unknown source "${options.sourceId}"`);
-
-    const gopSeconds = options.gopSeconds ?? 2;
-    const audioBitrate = options.audioBitrate ?? '128k';
-    const subtitles = loadSubtitleTracks(options.subtitles ?? []);
-    const renditions = await buildRenditions(options, source, audioBitrate, gopSeconds);
-
+    const subtitles = validateSubtitleTracks(options.subtitles ?? []);
     const definition: StreamDefinition = {
       id: options.id,
       mainSourceId: options.sourceId,
-      gopSeconds,
-      audioBitrate,
-      renditions,
+      renditions: source.renditions.map((r) => ({
+        index: r.index,
+        width: r.width,
+        height: r.height,
+        bitrate: r.bitrate,
+        codec: r.codec,
+      })),
       subtitles,
       ...(options.title !== undefined ? { title: options.title } : {}),
     };
     const runtime: StreamRuntime = {
       definition,
-      sourceCaches: new Map(),
       videoRules: [],
     };
     this.streams.set(definition.id, runtime);
@@ -217,7 +275,7 @@ export class YumeServer implements SessionHooks {
         scope: rule.scope,
         instruction: rule.instruction,
       }));
-      const plan = buildPlan(interrupts, stream.mainSourceId, source.probe.duration, lookup);
+      const plan = buildPlan(interrupts, stream.mainSourceId, source.duration, lookup);
       list.push(buildStreamInfo(stream, source, plan, (id) => this.sources.get(id), 0, 0));
     }
     return list;
@@ -226,8 +284,7 @@ export class YumeServer implements SessionHooks {
   /**
    * Add a persistent video-level interrupt rule to a stream.
    * Every viewer of the stream meets the rule at its point on the timeline.
-   * Active sessions of the stream restart at their current position with the
-   * new plan (new epoch).
+   * Active sessions get a plan change (new epoch) and keep their position.
    */
   addVideoInterrupt(streamId: StreamId, instruction: Instruction): InterruptInfo {
     const runtime = this.streams.get(streamId);
@@ -274,7 +331,7 @@ export class YumeServer implements SessionHooks {
       scope: rule.scope,
       instruction: rule.instruction,
     }));
-    const plan = buildPlan(interrupts, runtime.definition.mainSourceId, source.probe.duration, this.sourceLookup);
+    const plan = buildPlan(interrupts, runtime.definition.mainSourceId, source.duration, this.sourceLookup);
     return buildInterruptInfos(plan, 0).filter((entry) => entry.scope === 'video');
   }
 
@@ -289,9 +346,9 @@ export class YumeServer implements SessionHooks {
     const source = this.sources.get(id);
     if (!source) return undefined;
     return {
-      duration: source.probe.duration,
+      duration: source.duration,
       hasVideo: true,
-      hasAudio: source.probe.audio !== null,
+      hasAudio: source.audio !== null,
     };
   };
 
@@ -343,8 +400,6 @@ export class YumeServer implements SessionHooks {
   }
 }
 
-const MAX_SUBTITLE_BYTES = 4 * 1024 * 1024;
-
 const SUBTITLE_FORMATS: Record<string, SubtitleFormat> = {
   '.ass': 'ass',
   '.ssa': 'ass',
@@ -352,8 +407,8 @@ const SUBTITLE_FORMATS: Record<string, SubtitleFormat> = {
   '.vtt': 'vtt',
 };
 
-/** Read and validate the subtitle tracks of a new stream. */
-function loadSubtitleTracks(options: SubtitleTrackOption[]): SubtitleTrack[] {
+/** Validate the subtitle tracks of a new stream. */
+function validateSubtitleTracks(options: SubtitleTrackOption[]): SubtitleTrack[] {
   const tracks: SubtitleTrack[] = [];
   const ids = new Set<string>();
   for (let i = 0; i < options.length; i++) {
@@ -363,102 +418,24 @@ function loadSubtitleTracks(options: SubtitleTrackOption[]): SubtitleTrack[] {
     if (ids.has(id)) throw new Error(`Subtitle track id "${id}" is used more than once`);
     if (!option.label) throw new Error(`Subtitle track "${id}" needs a label`);
     if (!option.language) throw new Error(`Subtitle track "${id}" needs a language`);
-    const file = resolve(option.file);
-    const format = option.format ?? SUBTITLE_FORMATS[extname(file).toLowerCase()];
+    if (typeof option.uri !== 'string' || option.uri.length === 0) {
+      throw new Error(`Subtitle track "${id}" needs a uri`);
+    }
+    let pathname = option.uri;
+    try {
+      pathname = new URL(option.uri).pathname;
+    } catch {
+      // Relative URI: use the text as is.
+    }
+    const ext = pathname.slice(pathname.lastIndexOf('.')).toLowerCase();
+    const format = option.format ?? SUBTITLE_FORMATS[ext];
     if (!format) {
       throw new Error(`Subtitle track "${id}" has an unknown format; use .ass, .ssa, .srt or .vtt`);
     }
-    let stats;
-    try {
-      stats = statSync(file);
-    } catch {
-      throw new Error(`Subtitle track "${id}": file "${file}" is not readable`);
-    }
-    if (!stats.isFile()) throw new Error(`Subtitle track "${id}": "${file}" is not a file`);
-    if (stats.size > MAX_SUBTITLE_BYTES) {
-      throw new Error(`Subtitle track "${id}": file is larger than ${MAX_SUBTITLE_BYTES / (1024 * 1024)} MB`);
-    }
-    if (stats.size === 0) throw new Error(`Subtitle track "${id}": file is empty`);
-    const text = readFileSync(file, 'utf8');
-    const data = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
     ids.add(id);
-    tracks.push({ id, label: option.label, language: option.language, format, data });
+    tracks.push({ id, label: option.label, language: option.language, format, uri: option.uri });
   }
   return tracks;
-}
-
-const DEFAULT_HEIGHTS = [1080, 720, 480, 360];
-
-function defaultVideoBitrate(height: number): string {
-  if (height >= 1000) return '4000k';
-  if (height >= 700) return '2500k';
-  if (height >= 450) return '1200k';
-  if (height >= 330) return '700k';
-  return '400k';
-}
-
-function even(value: number): number {
-  return Math.max(2, Math.round(value / 2) * 2);
-}
-
-/** Resolve the stream's rendition ladder and probe each rendition's codec string. */
-async function buildRenditions(
-  options: CreateStreamOptions,
-  source: RegisteredSource,
-  audioBitrate: string,
-  gopSeconds: number,
-): Promise<RenditionSpec[]> {
-  const sourceWidth = source.probe.video.width;
-  const sourceHeight = source.probe.video.height;
-  let specs = options.renditions ?? [];
-  if (specs.length === 0) {
-    const heights = [...new Set([...DEFAULT_HEIGHTS.filter((h) => h <= sourceHeight), sourceHeight])].sort((a, b) => a - b);
-    specs = heights.map((height) => ({ height }));
-  }
-  const resolved = specs.map((spec) => {
-    const height = even(
-      spec.height ?? (spec.width !== undefined ? Math.round((sourceHeight * spec.width) / sourceWidth) : sourceHeight),
-    );
-    const width = even(spec.width ?? Math.round((sourceWidth * height) / sourceHeight));
-    return { width, height, videoBitrate: spec.videoBitrate ?? defaultVideoBitrate(height) };
-  });
-  // Lowest quality first. Index follows that order.
-  resolved.sort(
-    (a, b) =>
-      parseBitrate(a.videoBitrate) - parseBitrate(b.videoBitrate) ||
-      a.height - b.height ||
-      a.width - b.width,
-  );
-  const unique = resolved.filter(
-    (r, i) =>
-      i === 0 ||
-      r.width !== resolved[i - 1]!.width ||
-      r.height !== resolved[i - 1]!.height ||
-      r.videoBitrate !== resolved[i - 1]!.videoBitrate,
-  );
-  const audioBits = source.probe.audio ? parseBitrate(audioBitrate) : 0;
-  const ladder: RenditionSpec[] = [];
-  for (const r of unique) {
-    const { codec } = await probeVideoCodec({
-      filePath: source.path,
-      startTime: 0,
-      fps: source.probe.video.frameRate,
-      gopSeconds,
-      videoBitrate: r.videoBitrate,
-      width: r.width,
-      height: r.height,
-    });
-    ladder.push({
-      index: ladder.length,
-      width: r.width,
-      height: r.height,
-      videoBitrate: r.videoBitrate,
-      bitrate: parseBitrate(r.videoBitrate) + audioBits,
-      codec,
-    });
-  }
-  if (ladder.length === 0) throw new Error('A stream needs at least one rendition');
-  return ladder;
 }
 
 /** Create a server and start listening. */

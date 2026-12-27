@@ -1,19 +1,12 @@
 /**
  * WebSocket transport for the browser client.
- * Text frames are JSON control messages; binary frames are media packets.
+ * Text frames are JSON control messages; media comes from the CDN over HTTP.
  */
 
-import {
-  parseServerMessage,
-  readPacket,
-  type ClientMessage,
-  type PacketHeader,
-  type ServerMessage,
-} from '@yume-stream/protocol';
+import { parseServerMessage, type ClientMessage, type ServerMessage } from '@yume-stream/protocol';
 
 export interface TransportHandlers {
   onMessage(message: ServerMessage): void;
-  onPacket(header: PacketHeader, payload: Uint8Array): void;
   onClose(code: number, reason: string): void;
 }
 
@@ -27,32 +20,42 @@ export class StreamTransport {
     this.handlers = handlers;
   }
 
+  /** Open the WebSocket. Resolves when the connection is open. */
   connect(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(this.url);
-      ws.binaryType = 'arraybuffer';
+      let opened = false;
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(this.url);
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
       this.ws = ws;
-
-      ws.onopen = () => resolve();
-      ws.onerror = () => reject(new Error(`WebSocket connection to ${this.url} failed`));
-      ws.onclose = (event) => {
-        this.ws = null;
-        this.handlers.onClose(event.code, event.reason);
+      ws.onopen = () => {
+        opened = true;
+        resolve();
       };
-      ws.onmessage = (event) => {
-        if (typeof event.data === 'string') {
-          const message = parseServerMessage(event.data);
-          if (message) this.handlers.onMessage(message);
+      ws.onerror = () => {
+        if (!opened) {
+          reject(new Error(`Could not connect to ${this.url}`));
+        }
+      };
+      ws.onclose = (event) => {
+        if (!opened) {
+          reject(new Error(`Connection closed before open (${event.code})`));
           return;
         }
-        if (event.data instanceof ArrayBuffer) {
-          try {
-            const { header, payload } = readPacket(new Uint8Array(event.data));
-            this.handlers.onPacket(header, payload);
-          } catch (err) {
-            console.error('[YumeStream] bad media packet:', err);
-          }
+        if (this.ws === ws) {
+          this.ws = null;
+          this.handlers.onClose(event.code, event.reason);
         }
+      };
+      ws.onmessage = (event) => {
+        if (typeof event.data !== 'string') return;
+        const message = parseServerMessage(event.data);
+        if (message) this.handlers.onMessage(message);
+        else console.error('[YumeStream] bad control message');
       };
     });
   }

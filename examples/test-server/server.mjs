@@ -2,8 +2,13 @@
  * Yume-Stream test server.
  *
  * Starts:
- *   1. a Yume-Stream media server (HTTP + WebSocket) on port 8080
- *   2. a small static file server for the test page on port 8081
+ *   1. a Yume-Stream control server (HTTP + WebSocket) on port 8080: plan,
+ *      interrupts and session messages only; it never handles media bytes
+ *   2. a static file server for the test page on port 8081, which also serves
+ *      the HLS packages (m3u8 + fMP4) as the test CDN under /cdn/
+ *
+ * Before the servers start, the test video and clip are packaged into HLS
+ * (tmp/example-cdn/) so the client can fetch and decode them directly.
  *
  * Run:  npm run example
  * Open: http://localhost:8081
@@ -36,6 +41,7 @@ import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createYumeServer } from '@yume-stream/server';
+import { packageHls } from '@yume-stream/packager';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
@@ -223,35 +229,84 @@ if (!existsSync(testFontPath)) {
   }
 }
 
-// ---- Yume-Stream media server ----
+// ---- HLS packages served by the test CDN (page server /cdn/) ----
+// The control server never touches media. Each source is packaged once into
+// tmp/example-cdn/<key>/ (HLS m3u8 + fMP4) and served as static files.
+const cdnRoot = path.join(root, 'tmp/example-cdn');
+mkdirSync(cdnRoot, { recursive: true });
+const ladder = [
+  { height: 180, videoBitrate: 250000 },
+  { height: 240, videoBitrate: 450000 },
+  { height: 360, videoBitrate: 900000 },
+  { height: 1080, videoBitrate: 6000000 },
+];
+const packageKey = (sourceId, file) => {
+  const st = statSync(file);
+  const ladderKey = ladder.map((r) => `${r.height}:${r.videoBitrate}`).join('_');
+  return `${sourceId}-${path.basename(file)}-${st.size}-${Math.round(st.mtimeMs)}-${ladderKey}-ultrafast-v1`;
+};
+const cdnPackages = new Map();
+async function ensureSourcePackage(sourceId, file) {
+  const dirName = packageKey(sourceId, file);
+  const dir = path.join(cdnRoot, dirName);
+  const metaPath = path.join(dir, 'metadata.json');
+  let metadata;
+  if (existsSync(metaPath)) {
+    metadata = JSON.parse(readFileSync(metaPath, 'utf8'));
+  } else {
+    console.log(`Packaging "${sourceId}" into HLS for the test CDN...`);
+    mkdirSync(dir, { recursive: true });
+    metadata = await packageHls(file, dir, { renditions: ladder, preset: 'ultrafast', audioBitrate: 128000 });
+  }
+  cdnPackages.set(dirName, dir);
+  const base = `/cdn/${dirName}`;
+  return {
+    duration: metadata.duration,
+    video: { width: metadata.video.width, height: metadata.video.height, frameRate: metadata.video.frameRate },
+    audio: metadata.audio,
+    renditions: metadata.renditions.map((r) => ({
+      width: r.width,
+      height: r.height,
+      bitrate: r.bitrate,
+      codec: r.codec,
+      uri: `${base}/${r.uri}`,
+    })),
+    audioUri: metadata.audioUri ? `${base}/${metadata.audioUri}` : null,
+  };
+}
+const mainSource = await ensureSourcePackage('main', mediaPath);
+const clipSource = await ensureSourcePackage('clip', clipPath);
+
+// Subtitle files are served under the CDN path too.
+const subtitleFiles = new Map([
+  ['sub-en.srt', sampleSubtitles.srt],
+  ['sub-tr.vtt', sampleSubtitles.vtt],
+  ['sub-en.ass', sampleSubtitles.ass],
+]);
+
+// ---- Yume-Stream control server ----
 const yume = await createYumeServer({ port, host });
-const source = await yume.addSource('main', mediaPath, { label: 'Test video' });
-await yume.addSource('clip', clipPath, { label: 'Insert clip' });
-await yume.createStream({
+yume.addSource('main', { ...mainSource, label: 'Test video' });
+yume.addSource('clip', { ...clipSource, label: 'Insert clip' });
+yume.createStream({
   id: 'demo',
   sourceId: 'main',
   title: 'Yume-Stream demo',
   // Small quality ladder so quality switching and ABR can be tried with the test video.
   // The 1080p step is upscaled from the test source and uses a high bitrate.
-  renditions: [
-    { width: 1920, height: 1080, videoBitrate: '6000k' },
-    { height: 360, videoBitrate: '900k' },
-    { height: 240, videoBitrate: '450k' },
-    { height: 180, videoBitrate: '250k' },
-  ],
   subtitles: [
-    { id: 'en-srt', label: 'English (SRT)', language: 'en', file: sampleSubtitles.srt },
-    { id: 'tr-vtt', label: 'Türkçe (VTT)', language: 'tr', file: sampleSubtitles.vtt },
-    { id: 'en-ass', label: 'English (ASS)', language: 'en', file: sampleSubtitles.ass },
+    { id: 'en-srt', label: 'English (SRT)', language: 'en', uri: '/cdn/subs/sub-en.srt' },
+    { id: 'tr-vtt', label: 'Türkçe (VTT)', language: 'tr', uri: '/cdn/subs/sub-tr.vtt' },
+    { id: 'en-ass', label: 'English (ASS)', language: 'en', uri: '/cdn/subs/sub-en.ass' },
   ],
 });
-console.log(`Source "main": ${source.duration.toFixed(1)}s, ${source.video.width}x${source.video.height} @ ${source.video.frameRate}fps`);
+console.log(`Source "main": ${mainSource.duration.toFixed(1)}s, ${mainSource.video.width}x${mainSource.video.height} @ ${mainSource.video.frameRate}fps`);
 const demo = yume.getStreams().find((s) => s.attributes.streamId === 'demo');
 if (demo) {
-  const ladder = demo.attributes.renditions
+  const ladderText = demo.attributes.renditions
     .map((r) => `${r.index}: ${r.width}x${r.height} @ ${Math.round(r.bitrate / 1000)} kbps (${r.codec})`)
     .join(', ');
-  console.log(`Renditions:         ${ladder}`);
+  console.log(`Renditions:         ${ladderText}`);
 }
 const shownHost = exposed ? '<this-machine-ip>' : host;
 const lanAddresses = Object.values(networkInterfaces())
@@ -261,6 +316,7 @@ const lanAddresses = Object.values(networkInterfaces())
 const httpProto = useHttps ? 'https' : 'http';
 console.log(`Yume-Stream server: ws://${shownHost}:${yume.port}/ws  (stream id: "demo")`);
 console.log(`Stream list:        http://${shownHost}:${yume.port}/streams`);
+console.log(`Test CDN:           ${httpProto}://${shownHost}:${pagePort}/cdn/  (HLS packages on the page origin)`);
 if (exposed) {
   for (const address of lanAddresses) {
     if (useHttps) {
@@ -372,6 +428,45 @@ const pageHandler = (req, res) => {
     }
     res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' });
     res.end('Method not allowed');
+    return;
+  }
+  if (urlPath.startsWith('/cdn/')) {
+    const rest = urlPath.slice('/cdn/'.length);
+    let filePath = null;
+    if (rest.startsWith('subs/')) {
+      filePath = subtitleFiles.get(rest.slice('subs/'.length)) ?? null;
+    } else {
+      const slash = rest.indexOf('/');
+      const dirName = slash < 0 ? '' : rest.slice(0, slash);
+      const rel = slash < 0 ? '' : rest.slice(slash + 1);
+      const dir = cdnPackages.get(dirName);
+      if (dir && rel) {
+        const candidate = path.resolve(dir, rel);
+        if (candidate.startsWith(dir + path.sep) && existsSync(candidate) && statSync(candidate).isFile()) {
+          filePath = candidate;
+        }
+      }
+    }
+    if (!filePath) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'access-control-allow-origin': '*' });
+      res.end('Not found');
+      return;
+    }
+    const CDN_MIME = {
+      '.m3u8': 'application/vnd.apple.mpegurl',
+      '.m4s': 'video/iso.segment',
+      '.mp4': 'video/mp4',
+      '.json': 'application/json',
+      '.srt': 'text/plain; charset=utf-8',
+      '.vtt': 'text/vtt; charset=utf-8',
+      '.ass': 'text/plain; charset=utf-8',
+    };
+    res.writeHead(200, {
+      'content-type': CDN_MIME[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream',
+      'access-control-allow-origin': '*',
+      'cache-control': 'no-store',
+    });
+    createReadStream(filePath).pipe(res);
     return;
   }
   if (urlPath.startsWith('/octopus/')) {

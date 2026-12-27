@@ -1,8 +1,9 @@
 /**
  * @yume-stream/server
  *
- * Node.js server package: HTTP + WebSocket stream server, ffmpeg pipeline
- * (H.264 + Opus) and per-viewer sessions.
+ * Node.js control server package: HTTP + WebSocket control endpoint,
+ * stream plan and interrupt engine. Media (HLS on a CDN) is fetched and
+ * decoded by clients; the server never handles media bytes.
  */
 
 export {
@@ -11,14 +12,28 @@ export {
   type YumeServerOptions,
   type AddSourceOptions,
   type CreateStreamOptions,
-  type RenditionOption,
+  type SourceRenditionInput,
+  type SubtitleTrackOption,
   type StreamHandle,
 } from './server.js';
 export { StreamSession, type SessionHooks } from './session.js';
-export { encodeStream, probeVideoCodec, type EncodeOptions, type EncodedPacket } from './encoder.js';
-export { probeFile, type ProbedSource } from './probe.js';
-export { StreamMediaCache, type VideoSegment, type AudioSegment } from './cache.js';
-export { AnnexBSplitter, buildAvcC, extractParameterSets, avcCodecString, type AccessUnit } from './avc.js';
-export { OggOpusReader, opusPacketSamples, type OggOpusPacket } from './ogg.js';
 export { WsConnection, acceptWebSocket, type WsHandlers } from './ws.js';
-export { parseBitrate, type RegisteredSource, type RenditionSpec, type StreamDefinition, type StreamRuntime } from './stream.js';
+export type {
+  RegisteredSource,
+  SourceRenditionMedia,
+  StreamDefinition,
+  StreamRuntime,
+  SubtitleTrack,
+} from './stream.js';
+export {
+  buildInterruptInfos,
+  buildPlan,
+  interruptStatusAt,
+  validateInstruction,
+  type EffectivePlan,
+  type PlanInterrupt,
+  type PlanInterruptSpan,
+  type PlanSourceInfo,
+  type SourceLookup,
+  type TrackRun,
+} from './plan.js';

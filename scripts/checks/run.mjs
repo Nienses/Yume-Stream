@@ -12,6 +12,7 @@ const noBrowser = process.argv.includes('--no-browser');
 
 const nodeChecks = [
   'check-stretch.mjs',
+  'check-packager.mjs',
   'check-server.mjs',
   'check-flow.mjs',
   'check-step3.mjs',
@@ -91,13 +92,13 @@ async function startTestServer(pagePort) {
   );
   const url = `https://localhost:${pagePort}/`;
   const start = Date.now();
-  while (Date.now() - start < 30000) {
+  while (Date.now() - start < 90000) {
     if (child.exitCode !== null) throw new Error('Test server exited before it was ready');
     if (await pageReady(url)) return { child, url };
     await sleep(200);
   }
   child.kill('SIGKILL');
-  throw new Error('Test server did not start in 30 s');
+  throw new Error('Test server did not start in 90 s');
 }
 
 function stopTestServer(child) {
